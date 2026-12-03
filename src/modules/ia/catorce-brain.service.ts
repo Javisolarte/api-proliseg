@@ -652,6 +652,17 @@ export class CatorceBrainService {
 
     const totalBrainDocs = brainDocsCount?.[0]?.total || 45;
 
+    const empleadosPorCiudad: Record<string, number> = {};
+    for (const e of empleados) {
+      const c = String(e?.ciudad || '').trim();
+      if (c) empleadosPorCiudad[c] = (empleadosPorCiudad[c] || 0) + 1;
+    }
+    const puestosPorCiudad: Record<string, number> = {};
+    for (const p of puestos) {
+      const c = String(p?.ciudad || '').trim();
+      if (c) puestosPorCiudad[c] = (puestosPorCiudad[c] || 0) + 1;
+    }
+
     const telemetryResult = {
       timestamp: new Date().toISOString(),
       assistantName: 'CATORCE',
@@ -686,8 +697,21 @@ export class CatorceBrainService {
         turnosRegistrados: turnosList.length,
         reemplazosPendientes: reemplazosList.filter((r: any) => r.estado === 'pendiente').length,
       },
+      resumenPorCiudad: {
+        empleadosPorCiudad,
+        puestosPorCiudad,
+      },
       detalles: {
         puestos: puestos.map((p: any) => ({ id: p.id, nombre: p.nombre, ciudad: p.ciudad, cliente_id: p.cliente_id })),
+        empleados: empleados.map((e: any) => ({
+          id: e.id,
+          nombre_completo: e.nombre_completo,
+          cedula: e.cedula,
+          ciudad: e.ciudad,
+          rol: e.rol,
+          asignado: e.asignado,
+          fecha_nacimiento: e.fecha_nacimiento,
+        })),
         clientes: clientes.map((c: any) => ({ id: c.id, nombre_empresa: c.nombre_empresa, nit: c.nit, contacto: c.contacto })),
         contratos: contratos.slice(0, 50),
         controlesAcceso: dispositivos.map((d: any) => ({
