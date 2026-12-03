@@ -163,14 +163,14 @@ export class CatorceBrainService {
     private readonly supabase: SupabaseService,
     private readonly gemini: GeminiService,
     private readonly controlAccesoService: ControlAccesoService,
-  ) {}
+  ) { }
 
   async onModuleInit() {
     setTimeout(() => {
       this.initializeIaBrainSchemaAndSync().catch((err) =>
         this.logger.warn(`⚠️ Inicialización diferida de ia_brain: ${err.message}`),
       );
-      this.getRealtimeBrainTelemetry().catch(() => {});
+      this.getRealtimeBrainTelemetry().catch(() => { });
     }, 2500);
   }
 
@@ -311,7 +311,7 @@ export class CatorceBrainService {
     }
 
     await this.syncLocalProlisegBrainFiles();
-    this.backfillMissingBrainEmbeddings(6).catch(() => {});
+    this.backfillMissingBrainEmbeddings(6).catch(() => { });
   }
 
   /**
@@ -718,7 +718,7 @@ export class CatorceBrainService {
       try {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) return parsed.map(Number).filter((n) => Number.isFinite(n));
-      } catch {}
+      } catch { }
     }
     return [];
   }
@@ -759,7 +759,7 @@ export class CatorceBrainService {
         this.queryEmbeddingCache.set(key, { vec, expiresAt: now + 300_000 });
         return vec;
       }
-    } catch {}
+    } catch { }
     return [];
   }
 
@@ -1172,8 +1172,8 @@ ${contenido}
     const [memRows, docRows] = await Promise.all([
       userId
         ? this.runSql<any>(
-            `SELECT id, tipo_memoria, clave, hecho_recordado, importancia, created_at FROM ia_brain.memoria_usuarios WHERE usuario_id = ${userId} AND activo = true AND clave <> 'trato_preferido' ORDER BY importancia DESC, created_at DESC LIMIT 25`,
-          )
+          `SELECT id, tipo_memoria, clave, hecho_recordado, importancia, created_at FROM ia_brain.memoria_usuarios WHERE usuario_id = ${userId} AND activo = true AND clave <> 'trato_preferido' ORDER BY importancia DESC, created_at DESC LIMIT 25`,
+        )
         : Promise.resolve([]),
       this.runSql<any>(
         `SELECT id, titulo, categoria, Left(contenido, 600) AS contenido, created_at FROM ia_brain.conocimiento_corporativo WHERE activo = true AND (ruta_archivo LIKE '09_Memoria_Colectiva_Catorce/%' OR categoria IN ('Reglas de Comportamiento', 'Procedimientos Operativos', 'Datos de Puestos y Clientes', 'Preferencias de Usuario', '09_Memoria_Colectiva_Catorce')) ORDER BY updated_at DESC LIMIT 25`,
@@ -1456,9 +1456,8 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
       minuta: nuevaMinuta,
       puestoMatched: { id: puestoId, nombre: puestoNombre },
       auditCode: auditRecord.codigo_auditoria,
-      summaryMessage: `He registrado la novedad en el Libro de Minutas oficial de Prolicontrol:\n\n- Puesto verificado: ${puestoNombre}${puestoCiudad}\n${
-        params.persona_involucrada ? `- Persona o visitante: ${params.persona_involucrada}\n` : ''
-      }- Novedad: ${params.detalle_novedad}\n- Registro ID: #${nuevaMinuta?.id}\n- Código de Auditoría: ${auditRecord.codigo_auditoria}\n\n¿Desea reportar alguna otra novedad en este puesto?`,
+      summaryMessage: `He registrado la novedad en el Libro de Minutas oficial de Prolicontrol:\n\n- Puesto verificado: ${puestoNombre}${puestoCiudad}\n${params.persona_involucrada ? `- Persona o visitante: ${params.persona_involucrada}\n` : ''
+        }- Novedad: ${params.detalle_novedad}\n- Registro ID: #${nuevaMinuta?.id}\n- Código de Auditoría: ${auditRecord.codigo_auditoria}\n\n¿Desea reportar alguna otra novedad en este puesto?`,
     };
   }
 
@@ -1480,12 +1479,12 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
 
     const filtered = filterNorm
       ? allDevices.filter((d: any) => {
-          const text = `${d.nombre_identificador} ${d.puesto?.nombre || ''} ${d.ip_direccion} ${d.configuracion_tecnica?.marca || ''}`
-            .toLowerCase()
-            .normalize('NFD')
-            .replace(/[\u0300-\u036f]/g, '');
-          return text.includes(filterNorm);
-        })
+        const text = `${d.nombre_identificador} ${d.puesto?.nombre || ''} ${d.ip_direccion} ${d.configuracion_tecnica?.marca || ''}`
+          .toLowerCase()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '');
+        return text.includes(filterNorm);
+      })
       : allDevices;
 
     const mapped = filtered.map((d: any) => ({
@@ -1554,7 +1553,7 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
       VALUES
         ('SES_${key}', ${userId || 'NULL'}, '${safeName}', '${safeRole}', '${canal}', '${safeMsg}', '${safeReply}', '${nodesJson}'::jsonb, '${toolsJson}'::jsonb)
     `;
-    this.runSql(sql).catch(() => {});
+    this.runSql(sql).catch(() => { });
   }
 
   public async getRecentConversationHistory(user: any): Promise<{ role: string; text: string }[]> {
@@ -1995,7 +1994,7 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
     try {
       const res = await this.runSql('SELECT COUNT(*)::int AS total FROM ia_brain.conocimiento_corporativo WHERE activo = true');
       if (res?.[0]?.total) brainDocsCount = res[0].total;
-    } catch {}
+    } catch { }
 
     const uptimeHours = Number((os.uptime() / 3600).toFixed(2));
     const processUptimeHours = Number((process.uptime() / 3600).toFixed(2));
@@ -2492,33 +2491,33 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
     `;
 
     const persistAudit = async () => {
-    await this.runSql(sql);
+      await this.runSql(sql);
 
-    // Registro en auditoría transaccional de PostgreSQL si aplica tabla pública
-    if (params.tablaDestino) {
+      // Registro en auditoría transaccional de PostgreSQL si aplica tabla pública
+      if (params.tablaDestino) {
+        try {
+          const cleanTable = params.tablaDestino.replace(/^public\./, '');
+          const regIdNum = Number(params.registroId) || 0;
+          const admin = this.supabase.getSupabaseAdminClient();
+          await admin.from('auditoria').insert({
+            tabla_afectada: cleanTable,
+            registro_id: regIdNum,
+            accion: params.accion.includes('CREAR') ? 'INSERT' : params.accion.includes('MODIFICAR') ? 'UPDATE' : 'INSERT',
+            datos_anteriores: params.datosAnteriores || null,
+            datos_nuevos: params.datosPosteriores || params.parametros || null,
+            usuario_id: solicitanteId,
+          });
+        } catch { }
+      }
+
+      // Respaldo físico en Markdown en el Segundo Cerebro
       try {
-        const cleanTable = params.tablaDestino.replace(/^public\./, '');
-        const regIdNum = Number(params.registroId) || 0;
-        const admin = this.supabase.getSupabaseAdminClient();
-        await admin.from('auditoria').insert({
-          tabla_afectada: cleanTable,
-          registro_id: regIdNum,
-          accion: params.accion.includes('CREAR') ? 'INSERT' : params.accion.includes('MODIFICAR') ? 'UPDATE' : 'INSERT',
-          datos_anteriores: params.datosAnteriores || null,
-          datos_nuevos: params.datosPosteriores || params.parametros || null,
-          usuario_id: solicitanteId,
-        });
-      } catch {}
-    }
-
-    // Respaldo físico en Markdown en el Segundo Cerebro
-    try {
-      const auditFolder = path.join(this.brainDirectory, '10_Auditoria_Acciones_Catorce');
-      fs.mkdirSync(auditFolder, { recursive: true });
-      const logFile = path.join(auditFolder, `Auditoria_${new Date().toISOString().slice(0, 10)}.md`);
-      const entryLine = `- **[${new Date().toLocaleTimeString('es-CO')}] \`${codigo_auditoria}\`** | **SHA-256:** \`${hash_integridad.slice(0, 12)}...\` | **Agente:** \`${params.subagente}\` | **Acción:** \`${params.accion}\` | **Solicita:** ${solicitanteNombre} | **Autoriza:** ${autorizadorNombre} | **Comando:** *"${params.comandoOriginal}"*\n`;
-      fs.appendFileSync(logFile, entryLine, 'utf8');
-    } catch {}
+        const auditFolder = path.join(this.brainDirectory, '10_Auditoria_Acciones_Catorce');
+        fs.mkdirSync(auditFolder, { recursive: true });
+        const logFile = path.join(auditFolder, `Auditoria_${new Date().toISOString().slice(0, 10)}.md`);
+        const entryLine = `- **[${new Date().toLocaleTimeString('es-CO')}] \`${codigo_auditoria}\`** | **SHA-256:** \`${hash_integridad.slice(0, 12)}...\` | **Agente:** \`${params.subagente}\` | **Acción:** \`${params.accion}\` | **Solicita:** ${solicitanteNombre} | **Autoriza:** ${autorizadorNombre} | **Comando:** *"${params.comandoOriginal}"*\n`;
+        fs.appendFileSync(logFile, entryLine, 'utf8');
+      } catch { }
     };
 
     if (params.background) {
@@ -2551,7 +2550,7 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
           record = dbRows[0];
           this.inMemoryWorkingMemory.set(userId, record);
         }
-      } catch {}
+      } catch { }
     }
 
     if (!record || !record.activo) return null;
@@ -2562,7 +2561,7 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
       record.estado = 'EXPIRADA';
       this.runSql(
         `UPDATE ia_brain.memoria_trabajo SET activo = false, estado = 'EXPIRADA', updated_at = NOW() WHERE usuario_id = ${userId} AND activo = true`,
-      ).catch(() => {});
+      ).catch(() => { });
       return null;
     }
 
@@ -2623,7 +2622,7 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
       `UPDATE ia_brain.memoria_trabajo SET activo = false, updated_at = NOW() WHERE usuario_id = ${userId} AND activo = true;
        INSERT INTO ia_brain.memoria_trabajo (usuario_id, sesion_id, tarea_activa, operacion, datos_recolectados, campos_faltantes, estado, ultimo_prompt, token_confirmacion, activo)
        VALUES (${userId}, '${safeSession}', '${safeTask}', '${safeOp}', '${dataJson}'::jsonb, '${missingJson}'::jsonb, '${safeEstado}', '${safePrompt}', '${tokenConfirmacion}', true)`,
-    ).catch(() => {});
+    ).catch(() => { });
 
     return { tokenConfirmacion };
   }
@@ -2641,7 +2640,7 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
     const safeMotivo = String(motivo || 'Cancelado').slice(0, 500).replace(/'/g, "''");
     this.runSql(
       `UPDATE ia_brain.memoria_trabajo SET activo = false, estado = 'CANCELADO', ultimo_prompt = '${safeMotivo}', updated_at = NOW() WHERE usuario_id = ${userId} AND activo = true`,
-    ).catch(() => {});
+    ).catch(() => { });
   }
 
   // =========================================================================
@@ -3005,8 +3004,8 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
       ).catch(() => []),
       uid
         ? this.runSql<any>(
-            `SELECT tipo_memoria, clave, hecho_recordado FROM ia_brain.memoria_usuarios WHERE usuario_id = ${uid} AND activo = true AND clave <> 'trato_preferido' ORDER BY importancia DESC, created_at DESC LIMIT 12`,
-          ).catch(() => [])
+          `SELECT tipo_memoria, clave, hecho_recordado FROM ia_brain.memoria_usuarios WHERE usuario_id = ${uid} AND activo = true AND clave <> 'trato_preferido' ORDER BY importancia DESC, created_at DESC LIMIT 12`,
+        ).catch(() => [])
         : Promise.resolve([]),
     ]);
 
@@ -3061,7 +3060,7 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
       `INSERT INTO ia_brain.conocimiento_corporativo (codigo_documento, titulo, categoria, ruta_archivo, contenido, resumen, creado_por_id, creado_por_nombre, activo, updated_at)
        VALUES ('${code}', '${safeTitle}', 'Patrones Resueltos', '09_Memoria_Colectiva_Catorce/patrones_auto.md', '${safeContent}', '${safeContent.slice(0, 220)}', ${userId}, 'Auto-Aprendizaje CATORCE 2.0', true, NOW())
        ON CONFLICT (codigo_documento) DO UPDATE SET contenido = EXCLUDED.contenido, updated_at = NOW()`,
-    ).catch(() => {});
+    ).catch(() => { });
   }
 
   /**
@@ -4188,7 +4187,7 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
 
     try {
       await admin.from('asignacion_guardas_puesto').insert(payload);
-    } catch {}
+    } catch { }
 
     const audit = await this.recordAudit({
       user,
@@ -4352,11 +4351,11 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
     const fNorm = this.normalizeFuzzy(filtro || '');
     const filtered = fNorm
       ? allDevices.filter((d: any) => {
-          const hay = this.normalizeFuzzy(
-            `${d.nombre_identificador || ''} ${d.puesto?.nombre || ''} ${d.ip_direccion || ''} ${d.configuracion_tecnica?.marca || ''} ${d.configuracion_tecnica?.ubicacion || ''}`,
-          );
-          return hay.includes(fNorm) || this.scoreFuzzyMatch(fNorm, hay) >= 4;
-        })
+        const hay = this.normalizeFuzzy(
+          `${d.nombre_identificador || ''} ${d.puesto?.nombre || ''} ${d.ip_direccion || ''} ${d.configuracion_tecnica?.marca || ''} ${d.configuracion_tecnica?.ubicacion || ''}`,
+        );
+        return hay.includes(fNorm) || this.scoreFuzzyMatch(fNorm, hay) >= 4;
+      })
       : allDevices;
 
     return filtered.map((d: any) => ({
@@ -4526,9 +4525,9 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
     if (params.applyAll) {
       const targetList = cleanTarget
         ? allDevices.filter((d: any) => {
-            const hay = `${d.nombre_identificador || ''} ${d.puesto?.nombre || ''} ${d.puesto?.ciudad || ''} ${d.configuracion_tecnica?.ubicacion || ''}`;
-            return this.scoreFuzzyMatch(cleanTarget, hay) >= 4;
-          })
+          const hay = `${d.nombre_identificador || ''} ${d.puesto?.nombre || ''} ${d.puesto?.ciudad || ''} ${d.configuracion_tecnica?.ubicacion || ''}`;
+          return this.scoreFuzzyMatch(cleanTarget, hay) >= 4;
+        })
         : allDevices;
 
       const execList = targetList.length > 0 ? targetList : allDevices;
