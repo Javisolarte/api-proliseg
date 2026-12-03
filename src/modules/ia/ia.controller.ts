@@ -114,6 +114,7 @@ export class IaController {
       if (closed || res.writableEnded) return;
       try {
         res.write(`data: ${JSON.stringify(evt)}\n\n`);
+        (res as any).flush?.();
       } catch {}
     };
 

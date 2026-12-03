@@ -426,7 +426,10 @@ export class CatorceBrainService {
           return { rows: Array.isArray(data) ? data : [data] };
         }
         if (error && !this.isMissingRpcError(error)) {
-          this.preferredSqlRpc = 'exec_sql';
+          const isNetErr = /fetch failed|timeout|econn|network/i.test(String(error.message || ''));
+          if (!isNetErr) {
+            this.preferredSqlRpc = 'exec_sql';
+          }
           lastError = error.message;
           this.logger.debug(`runSql(exec_sql) aviso: ${error.message}`);
           return { rows: [], error: lastError };

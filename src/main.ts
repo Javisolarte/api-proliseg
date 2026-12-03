@@ -25,7 +25,19 @@ async function bootstrap() {
     cors: false,
   });
 
-  app.use(compression());
+  app.use(
+    compression({
+      filter: (req: any, res: any) => {
+        const accept = String(req?.headers?.accept || '');
+        const url = String(req?.originalUrl || req?.url || '');
+        const ct = String(res?.getHeader?.('Content-Type') || '');
+        if (url.includes('query-stream') || accept.includes('text/event-stream') || ct.includes('text/event-stream')) {
+          return false;
+        }
+        return compression.filter(req, res);
+      },
+    }),
+  );
   app.set("trust proxy", true);
 
   // 📁 Almacenamiento Local SSD de Alta Velocidad (/storage)

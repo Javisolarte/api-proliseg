@@ -262,9 +262,12 @@ export class IaService {
           if (cachedName && cachedName.expiresAt > Date.now()) {
             activeUserName = cachedName.name;
           } else {
-            const memories = await this.catorceBrain.runSql(
-              `SELECT hecho_recordado FROM ia_brain.memoria_usuarios WHERE usuario_id = ${uid} AND clave = 'trato_preferido' AND activo = true ORDER BY created_at DESC LIMIT 1`,
-            );
+            const memories = await Promise.race([
+              this.catorceBrain.runSql(
+                `SELECT hecho_recordado FROM ia_brain.memoria_usuarios WHERE usuario_id = ${uid} AND clave = 'trato_preferido' AND activo = true ORDER BY created_at DESC LIMIT 1`,
+              ),
+              new Promise<any[]>((resolve) => setTimeout(() => resolve([]), 1200)),
+            ]);
             const matchName = memories?.[0]?.hecho_recordado?.match(/"([^"]+)"/);
             const resolved = matchName?.[1]?.trim() || userName;
             activeUserName = resolved;
