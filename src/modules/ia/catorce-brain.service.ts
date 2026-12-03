@@ -509,8 +509,19 @@ export class CatorceBrainService {
    */
   public async getRealtimeBrainTelemetry(user?: any) {
     const now = Date.now();
-    if (this.telemetryCache && this.telemetryCache.expiresAt > now) {
-      return this.telemetryCache.data;
+    if (this.telemetryCache) {
+      if (this.telemetryCache.expiresAt > now) {
+        return this.telemetryCache.data;
+      }
+      // Stale-while-revalidate hasta 5 minutos: responder 0ms y refrescar en segundo plano
+      if (this.telemetryCache.expiresAt + 180_000 > now) {
+        if (!this.telemetryInFlight) {
+          this.telemetryInFlight = this.fetchRealtimeBrainTelemetry(user).finally(() => {
+            this.telemetryInFlight = null;
+          });
+        }
+        return this.telemetryCache.data;
+      }
     }
 
     if (this.telemetryInFlight) {
@@ -544,6 +555,7 @@ export class CatorceBrainService {
       brainDocsCount,
       userMemoryRes,
       recentAuditsRes,
+      empContratosRes,
     ] = await Promise.all([
       admin.from('puestos_trabajo').select('id, nombre, ciudad, direccion, activo, contrato_id').eq('activo', true),
       admin.from('subpuestos_trabajo').select('id, nombre, puesto_id, guardas_activos, activo').eq('activo', true),
@@ -563,15 +575,13 @@ export class CatorceBrainService {
         ? this.runSql(`SELECT id, tipo_memoria, clave, hecho_recordado, importancia, created_at FROM ia_brain.memoria_usuarios WHERE usuario_id = ${Number(user.id)} AND activo = true AND clave <> 'trato_preferido' ORDER BY importancia DESC, created_at DESC LIMIT 15`)
         : Promise.resolve([]),
       this.runSql(`SELECT id, codigo_auditoria, usuario_nombre, usuario_rol, subagente, accion_ejecutada, modulo_afectado, comando_original, exitoso, canal, created_at FROM ia_brain.auditoria_acciones ORDER BY created_at DESC LIMIT 20`),
+      admin.from('empleados').select('id, nombre_completo, cedula, contratos_personal!inner(fecha_inicio)').eq('activo', true),
     ]);
 
-    // Calcular quiénes siguen de vacaciones (próximos por cumplir aniversario o programados)
+    // Calcular quiénes siguen de vacaciones (en memoria usando el resultado paralelo)
     let proximasVacaciones: any[] = [];
     try {
-      const { data: empContratos } = await admin
-        .from('empleados')
-        .select('id, nombre_completo, cedula, contratos_personal!inner(fecha_inicio)')
-        .eq('activo', true);
+      const empContratos = empContratosRes?.data;
 
       const hoy = new Date();
       if (empContratos) {
@@ -705,7 +715,7 @@ export class CatorceBrainService {
       auditoriaReciente: recentAuditsRes || [],
     };
     if (!dispositivosResSafe.error && dispositivos.length > 0) {
-      this.telemetryCache = { data: telemetryResult, expiresAt: Date.now() + 60_000 };
+      this.telemetryCache = { data: telemetryResult, expiresAt: Date.now() + 120_000 };
     }
     return telemetryResult;
   }
@@ -749,7 +759,7 @@ export class CatorceBrainService {
     try {
       const vec = await Promise.race([
         this.gemini.generateEmbedding(query),
-        new Promise<number[]>((resolve) => setTimeout(() => resolve([]), 1200)),
+        new Promise<number[]>((resolve) => setTimeout(() => resolve([]), 550)),
       ]);
       if (Array.isArray(vec) && vec.length >= 16) {
         if (this.queryEmbeddingCache.size >= 100) {
@@ -850,22 +860,32 @@ export class CatorceBrainService {
         this.corporateDbDocsCache = { docs: normalizedDocs, expiresAt: now + 120_000 };
       }
 
-      const hasVectorizedDocs = this.corporateDbDocsCache.docs.some((d) => d.embeddingVec?.length >= 16);
-      const queryVec = hasVectorizedDocs && clean.length >= 10 ? await this.getQueryEmbeddingFast(clean) : [];
-
-      rows = this.corporateDbDocsCache.docs
-        .map((doc) => {
-          const hay = doc.search_norm || this.normalizeBrainText(doc.search_text || '');
-          let kwScore = 0;
-          for (const w of words) {
-            if (hay.includes(w)) {
-              const isUserTaught =
-                String(doc.ruta_archivo || '').startsWith('09_Memoria_Colectiva_Catorce') ||
-                doc.categoria === 'Reglas de Comportamiento' ||
-                doc.categoria === 'Procedimientos Operativos';
-              kwScore += isUserTaught ? 2 : 1;
-            }
+      // 1. Puntuación instantánea por palabras clave en RAM (0 ms)
+      const kwScored = this.corporateDbDocsCache.docs.map((doc) => {
+        const hay = doc.search_norm || this.normalizeBrainText(doc.search_text || '');
+        let kwScore = 0;
+        for (const w of words) {
+          if (hay.includes(w)) {
+            const isUserTaught =
+              String(doc.ruta_archivo || '').startsWith('09_Memoria_Colectiva_Catorce') ||
+              doc.categoria === 'Reglas de Comportamiento' ||
+              doc.categoria === 'Procedimientos Operativos';
+            kwScore += isUserTaught ? 2 : 1;
           }
+        }
+        return { doc, kwScore };
+      });
+      const maxKw = kwScored.reduce((mx, x) => Math.max(mx, x.kwScore), 0);
+
+      // 2. Solo pedir embedding remoto si no hubo coincidencias claras por keywords (< 2) en consultas descriptivas
+      const hasVectorizedDocs = this.corporateDbDocsCache.docs.some((d) => d.embeddingVec?.length >= 16);
+      const queryVec =
+        hasVectorizedDocs && maxKw < 2 && clean.length >= 16
+          ? await this.getQueryEmbeddingFast(clean)
+          : [];
+
+      rows = kwScored
+        .map(({ doc, kwScore }) => {
           const semScore =
             queryVec.length >= 16 && doc.embeddingVec?.length >= 16
               ? this.cosineSimilarity(queryVec, doc.embeddingVec)

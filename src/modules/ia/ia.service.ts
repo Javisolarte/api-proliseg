@@ -136,7 +136,7 @@ export class IaService {
     private readonly catorceSentinel: CatorceSentinelService,
     @Optional() private readonly catorceTools?: CatorceToolsService,
 
-  ) {}
+  ) { }
 
 
 
@@ -274,7 +274,7 @@ export class IaService {
             this.preferredNameCache.set(uid, { name: resolved, expiresAt: Date.now() + 60_000 });
           }
         }
-      } catch {}
+      } catch { }
 
 
 
@@ -427,7 +427,7 @@ export class IaService {
 
       // =========================================================================
 
-            // =========================================================================
+      // =========================================================================
       // 0️⃣-WM: GESTIÓN DE MEMORIA DE TRABAJO (SCRATCHPAD MULTI-TURNO)
       // =========================================================================
       const activeWM = await this.catorceBrain.getActiveWorkingMemory(user);
@@ -564,48 +564,48 @@ export class IaService {
             // Ya limpiada memoria de trabajo; continuar flujo normal fuera de CREAR_EMPLEADO
           } else
 
-          if (missing.length > 0) {
-            await this.catorceBrain.saveWorkingMemory(user, {
-              tarea_activa: `Creación de ${datos.nombre_completo}`,
-              operacion: 'CREAR_EMPLEADO',
-              datos_recolectados: datos,
-              campos_faltantes: missing,
-              estado: 'EN_PROGRESO',
-              ultimo_prompt: userQuery,
-            });
-            const askMsg = `Entendido ${activeUserName}. Para registrar a ${datos.nombre_completo} en Prolicontrol, por favor indíqueme su ${missing.join(' y ')}.`;
-            const audioUrl = await this.generateVoiceIfRequested(askMsg, canal);
-            return {
-              ok: true,
-              assistant: 'CATORCE',
-              actionExecuted: 'SOLICITUD_DATOS_EMPLEADO',
-              workingMemory: { tarea: `Creación de ${datos.nombre_completo}`, faltantes: missing },
-              message: askMsg,
-              audioUrl,
-              latencyMs: Date.now() - startTime,
-            };
-          } else {
-            await this.catorceBrain.saveWorkingMemory(user, {
-              tarea_activa: `Confirmación creación de ${datos.nombre_completo}`,
-              operacion: 'CREAR_EMPLEADO',
-              datos_recolectados: datos,
-              campos_faltantes: [],
-              estado: 'PENDIENTE_CONFIRMACION',
-              ultimo_prompt: userQuery,
-            });
-            const confirmPrompt = `Tengo la información lista para registrar en Prolicontrol:\n\n* Nombre: ${datos.nombre_completo}\n* Cédula: ${datos.cedula}\n* Teléfono: ${datos.telefono || 'No indicado'}\n* Cargo: ${datos.cargo || 'Vigilante'}\n\n¿Me confirma si procedo con el registro oficial en la base de datos?`;
-            const voiceSnippet = `${activeUserName}, tengo los datos de ${datos.nombre_completo}. ¿Confirma el registro oficial en la base de datos?`;
-            const audioUrl = await this.generateVoiceIfRequested(voiceSnippet, canal);
-            return {
-              ok: true,
-              assistant: 'CATORCE',
-              actionExecuted: 'CONFIRMACION_CREACION_EMPLEADO',
-              workingMemory: { estado: 'PENDIENTE_CONFIRMACION', datos },
-              message: confirmPrompt,
-              audioUrl,
-              latencyMs: Date.now() - startTime,
-            };
-          }
+            if (missing.length > 0) {
+              await this.catorceBrain.saveWorkingMemory(user, {
+                tarea_activa: `Creación de ${datos.nombre_completo}`,
+                operacion: 'CREAR_EMPLEADO',
+                datos_recolectados: datos,
+                campos_faltantes: missing,
+                estado: 'EN_PROGRESO',
+                ultimo_prompt: userQuery,
+              });
+              const askMsg = `Entendido ${activeUserName}. Para registrar a ${datos.nombre_completo} en Prolicontrol, por favor indíqueme su ${missing.join(' y ')}.`;
+              const audioUrl = await this.generateVoiceIfRequested(askMsg, canal);
+              return {
+                ok: true,
+                assistant: 'CATORCE',
+                actionExecuted: 'SOLICITUD_DATOS_EMPLEADO',
+                workingMemory: { tarea: `Creación de ${datos.nombre_completo}`, faltantes: missing },
+                message: askMsg,
+                audioUrl,
+                latencyMs: Date.now() - startTime,
+              };
+            } else {
+              await this.catorceBrain.saveWorkingMemory(user, {
+                tarea_activa: `Confirmación creación de ${datos.nombre_completo}`,
+                operacion: 'CREAR_EMPLEADO',
+                datos_recolectados: datos,
+                campos_faltantes: [],
+                estado: 'PENDIENTE_CONFIRMACION',
+                ultimo_prompt: userQuery,
+              });
+              const confirmPrompt = `Tengo la información lista para registrar en Prolicontrol:\n\n* Nombre: ${datos.nombre_completo}\n* Cédula: ${datos.cedula}\n* Teléfono: ${datos.telefono || 'No indicado'}\n* Cargo: ${datos.cargo || 'Vigilante'}\n\n¿Me confirma si procedo con el registro oficial en la base de datos?`;
+              const voiceSnippet = `${activeUserName}, tengo los datos de ${datos.nombre_completo}. ¿Confirma el registro oficial en la base de datos?`;
+              const audioUrl = await this.generateVoiceIfRequested(voiceSnippet, canal);
+              return {
+                ok: true,
+                assistant: 'CATORCE',
+                actionExecuted: 'CONFIRMACION_CREACION_EMPLEADO',
+                workingMemory: { estado: 'PENDIENTE_CONFIRMACION', datos },
+                message: confirmPrompt,
+                audioUrl,
+                latencyMs: Date.now() - startTime,
+              };
+            }
         }
 
         if (activeWM.operacion === 'GESTION_CONTRATO') {
@@ -797,8 +797,8 @@ export class IaService {
       // =========================================================================
       const isChainedMission =
         (/\b(revisa|audita|inspecciona|analiza|como estamos|como va|como esta|situacion|estado)\b/i.test(qNorm) &&
-         /\b(cabrachi|puesto|minutas|camaras|turnos|informe ejecutivo|mision)\b/i.test(qNorm) &&
-         (/\b(informe|gerencia|auditoria|novedades criticas|cobertura|completa|hoy)\b/i.test(qNorm) || /\bcabrachi\b/i.test(qNorm))) ||
+          /\b(cabrachi|puesto|minutas|camaras|turnos|informe ejecutivo|mision)\b/i.test(qNorm) &&
+          (/\b(informe|gerencia|auditoria|novedades criticas|cobertura|completa|hoy)\b/i.test(qNorm) || /\bcabrachi\b/i.test(qNorm))) ||
         /\b(mision operativa|auditoria integral|auditoria completa)\b/i.test(qNorm) ||
         (/\b(revisa|audita|como esta|como estamos|como va)\b/i.test(qNorm) && /\b(cabrachi|puesto)\b/i.test(qNorm));
 
@@ -1086,7 +1086,7 @@ export class IaService {
       // =========================================================================
       // 0-4: VISOR DE CONTRATO (CLIENTE O PUESTO)
       // =========================================================================
-            // 🔒 Control de Acceso Basado en Roles (RBAC) para Documentos Sensibles
+      // 🔒 Control de Acceso Basado en Roles (RBAC) para Documentos Sensibles
       const userRoleLower = (user?.rol || 'operador').toLowerCase();
       const isAuthorizedFinancials = ['superusuario', 'gerencia', 'administrativo', 'coordinador'].includes(userRoleLower) || isIngeniero;
 
@@ -1180,7 +1180,7 @@ export class IaService {
       }
 
       // =========================================================================
-            // =========================================================================
+      // =========================================================================
       // 0-4B: DIAGNSTICO DE RELEVOS Y PROBLEMAS DE COBERTURA
       // Ej: Tenemos un problema con los relevos, revisa qu est pasando
       // =========================================================================
@@ -1293,7 +1293,7 @@ export class IaService {
 
       if (isSaludProlicontrol) {
         const labRes = await this.catorceBrain.ejecutarLaboratorioTecnico(user);
-        
+
         const linesPruebas = labRes.pruebas.map((p: any) => `* [${p.estado}] **${p.nombre}** (${p.duracionMs} ms a las ${p.hora}): ${p.evidencia} — *Criterio: ${p.criterioAprobacion}*`).join('\n');
 
         const msg = `${activeUserName}, he ejecutado la batería completa del Laboratorio Técnico Diagnóstico sobre Prolicontrol:
@@ -1347,11 +1347,10 @@ ${linesPruebas}
             .join('\n');
         }
 
-        const msg = `${activeUserName}, he consultado el estado en vivo de los dispositivos de videovigilancia y control de acceso:\n\n* Total de equipos fuera de línea o con falla: **${count}**\n\n${
-          count > 0
+        const msg = `${activeUserName}, he consultado el estado en vivo de los dispositivos de videovigilancia y control de acceso:\n\n* Total de equipos fuera de línea o con falla: **${count}**\n\n${count > 0
             ? tableText + '\n\nSe sugiere despachar orden de revisión técnica a los puestos afectados.'
             : 'Todos los dispositivos IoT y cámaras registrados se encuentran actualmente en línea y transmitiendo con normalidad.'
-        }`;
+          }`;
 
         const voiceSnippet = count > 0
           ? `${activeUserName}, se detectaron ${count} dispositivos fuera de línea en los puestos. Ya he listado los equipos afectados en pantalla.`
@@ -1448,11 +1447,10 @@ ${linesPruebas}
             .join('\n');
         }
 
-        const msg = `${activeUserName}, he consultado los expedientes de personal en Prolicontrol:\n\n* Total de colaboradores con documentación vencida: **${count}**\n\n${
-          count > 0
+        const msg = `${activeUserName}, he consultado los expedientes de personal en Prolicontrol:\n\n* Total de colaboradores con documentación vencida: **${count}**\n\n${count > 0
             ? listText + '\n\nSe recomienda notificar a Coordinación Operativa para la renovación de afiliaciones.'
             : 'Todos los colaboradores activos cuentan con su documentación y seguridad social al día en el sistema.'
-        }`;
+          }`;
 
         const voiceSnippet = count > 0
           ? `${activeUserName}, he identificado ${count} empleados con documentación o seguridad social vencida en el sistema. Los detalles están en pantalla.`
@@ -1733,28 +1731,28 @@ ${linesPruebas}
         };
       }
 
-const isShortNameQuestion =
-  /\b(como te llamas|cual es tu nombre|tu nombre|como es tu nombre|quien habla|como te dicen)\b/i.test(qNorm) &&
-  !/\b(que haces|para que sirves|presentate|modulos|servicios|funciones|cuentame de ti)\b/i.test(qNorm);
+      const isShortNameQuestion =
+        /\b(como te llamas|cual es tu nombre|tu nombre|como es tu nombre|quien habla|como te dicen)\b/i.test(qNorm) &&
+        !/\b(que haces|para que sirves|presentate|modulos|servicios|funciones|cuentame de ti)\b/i.test(qNorm);
 
-if (isShortNameQuestion) {
-  const shortNameMsg = `${vocativeCtrl.includeThisTurn ? `${activeUserName}, ` : ''}soy CATORCE, también puede decirme 14, la Inteligencia Artificial Central y Segundo Cerebro de PROLISEG LTDA en Prolicontrol. ¿En qué le puedo colaborar?`;
-  const audioUrl = await this.generateVoiceIfRequested(shortNameMsg, canal);
-  this.catorceBrain.appendConversationTurn(user, userQuery, shortNameMsg, canal, ['core', 'brain'], ['CATORCE-CORE:nameReply']);
-  return {
-    ok: true,
-    assistant: 'CATORCE',
-    actionExecuted: 'IDENTIDAD_CATORCE',
-    activatedNodes: ['core', 'brain'],
-    toolsUsed: ['CATORCE-CORE:nameReply'],
-    message: shortNameMsg,
-    audioUrl,
-    audioDataUrl: audioUrl,
-    latencyMs: Date.now() - startTime,
-  };
-}
+      if (isShortNameQuestion) {
+        const shortNameMsg = `${vocativeCtrl.includeThisTurn ? `${activeUserName}, ` : ''}soy CATORCE, también puede decirme 14, la Inteligencia Artificial Central y Segundo Cerebro de PROLISEG LTDA en Prolicontrol. ¿En qué le puedo colaborar?`;
+        const audioUrl = await this.generateVoiceIfRequested(shortNameMsg, canal);
+        this.catorceBrain.appendConversationTurn(user, userQuery, shortNameMsg, canal, ['core', 'brain'], ['CATORCE-CORE:nameReply']);
+        return {
+          ok: true,
+          assistant: 'CATORCE',
+          actionExecuted: 'IDENTIDAD_CATORCE',
+          activatedNodes: ['core', 'brain'],
+          toolsUsed: ['CATORCE-CORE:nameReply'],
+          message: shortNameMsg,
+          audioUrl,
+          audioDataUrl: audioUrl,
+          latencyMs: Date.now() - startTime,
+        };
+      }
 
-const isPresentationIntent = /\b(presentate|quien eres|quien sos|que eres|que haces|presentate por favor|cuentame de ti|presentacion|cual es tu funcion|para que sirves)\b/i.test(qNorm);
+      const isPresentationIntent = /\b(presentate|quien eres|quien sos|que eres|que haces|presentate por favor|cuentame de ti|presentacion|cual es tu funcion|para que sirves)\b/i.test(qNorm);
 
       if (isPresentationIntent) {
 
@@ -1960,7 +1958,7 @@ Estoy conectada a la base de datos de PROLISEG LTDA para responder sus preguntas
 
             cumpleStr = bdate.toLocaleDateString('es-CO', { day: 'numeric', month: 'long', year: 'numeric' });
 
-          } catch {}
+          } catch { }
 
         }
 
@@ -2274,9 +2272,7 @@ Estoy conectada a la base de datos de PROLISEG LTDA para responder sus preguntas
 
           (d: any) =>
 
-            `* ${d.nombre} (${d.puesto}): IP ${d.ip}:${d.port} [${d.marca}] -> ${
-
-              d.enLinea ? 'EN LINEA (' + d.latenciaMs + ' ms)' : 'NO RESPONDE (' + d.estadoSocket + ')'
+            `* ${d.nombre} (${d.puesto}): IP ${d.ip}:${d.port} [${d.marca}] -> ${d.enLinea ? 'EN LINEA (' + d.latenciaMs + ' ms)' : 'NO RESPONDE (' + d.estadoSocket + ')'
 
             }`,
 
@@ -2304,15 +2300,13 @@ ${lines.join('\n')}
 
 
 
-${
+${devRes.offline > 0
 
-  devRes.offline > 0
+            ? 'ALERTA OPERATIVA: Se detectaron equipos sin respuesta inmediata. Se recomienda verificar alimentacion electrica PoE y enlace de red.'
 
-    ? 'ALERTA OPERATIVA: Se detectaron equipos sin respuesta inmediata. Se recomienda verificar alimentacion electrica PoE y enlace de red.'
+            : 'ESTADO DE CONECTIVIDAD: Todos los dispositivos evaluados presentan comunicacion y latencia normal.'
 
-    : 'ESTADO DE CONECTIVIDAD: Todos los dispositivos evaluados presentan comunicacion y latencia normal.'
-
-}`;
+          }`;
 
 
 
@@ -3011,12 +3005,12 @@ ${
           const loopRes = await this.geminiService.runToolLoop({
             prompt: nativePrompt,
             systemInstruction: nativeSystemInstruction,
-            functionDeclarations: this.catorceTools.getFunctionDeclarations(),
+            functionDeclarations: this.catorceTools.getRelevantFunctionDeclarations(qNorm),
             executeTool: (name, args) => this.catorceTools!.executeTool(name, args, toolCtx),
-            maxIterations: 4,
+            maxIterations: 3,
             temperature: 0.2,
             maxOutputTokens: 550,
-            timeoutMs: 9000,
+            timeoutMs: 11000,
             onToolStart: (toolName) => {
               emit?.({
                 type: 'status',
@@ -3080,11 +3074,10 @@ Usuario actual: "${activeUserName}" (Rol: ${user?.rol || 'superusuario'}, ID: ${
 
 REGLAS OBLIGATORIAS DE OPERACIÓN Y TRATO:
 
-1. TRATO NATURAL Y RESPETUOSO AL USUARIO: ${
-  vocativeCtrl.includeThisTurn
-    ? `El trato respetuoso del usuario es "${activeUserName}". En este mensaje puedes mencionarlo una sola vez con naturalidad y respeto (trato de usted), sin usar la palabra "jefe".`
-    : `Mantén siempre un trato formal de "usted" y máximo respeto hacia el usuario (${activeUserName}), pero EN ESTE MENSAJE NO repitas su nombre ni digas "${activeUserName}" ni "Ing. Solarte" ni "Ingeniero"; ve directo a la respuesta con naturalidad para no sonar repetitivo.`
-}
+1. TRATO NATURAL Y RESPETUOSO AL USUARIO: ${vocativeCtrl.includeThisTurn
+          ? `El trato respetuoso del usuario es "${activeUserName}". En este mensaje puedes mencionarlo una sola vez con naturalidad y respeto (trato de usted), sin usar la palabra "jefe".`
+          : `Mantén siempre un trato formal de "usted" y máximo respeto hacia el usuario (${activeUserName}), pero EN ESTE MENSAJE NO repitas su nombre ni digas "${activeUserName}" ni "Ing. Solarte" ni "Ingeniero"; ve directo a la respuesta con naturalidad para no sonar repetitivo.`
+        }
 
 2. ALCANCE DE SERVICIOS: Tienes control operativo total para gestionar TODOS los servicios de Prolicontrol:
 
@@ -3658,11 +3651,9 @@ Responde ÚNICAMENTE con el objeto JSON válido.`;
 
 
 
-          const successMsg = `Operación ejecutada en Prolicontrol (${crudRes.table}):\n\n${
+          const successMsg = `Operación ejecutada en Prolicontrol (${crudRes.table}):\n\n${plan.dbWrite.humanSummary || 'He registrado los cambios solicitados directamente en la base de datos.'
 
-            plan.dbWrite.humanSummary || 'He registrado los cambios solicitados directamente en la base de datos.'
-
-          }\n\n- Registro ID: #${crudRes.data?.id || 'OK'}\n- Código de Auditoría: ${crudRes.auditCode}`
+            }\n\n- Registro ID: #${crudRes.data?.id || 'OK'}\n- Código de Auditoría: ${crudRes.auditCode}`
 
             .replace(/[\u{1F600}-\u{1F64F}\u{1F300}-\u{1F5FF}\u{1F680}-\u{1F6FF}\u{1F700}-\u{1F77F}\u{1F780}-\u{1F7FF}\u{1F800}-\u{1F8FF}\u{1F900}-\u{1F9FF}\u{1FA00}-\u{1FA6F}\u{1FA70}-\u{1FAFF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}\u{2300}-\u{23FF}\u{2B50}\u{200D}\u{FE0F}]/gu, '');
 
@@ -3914,7 +3905,7 @@ Mensaje del usuario: "${userQuery}"`;
           canal: params.canal,
           background: true,
         })
-        .catch(() => {});
+        .catch(() => { });
     }
 
     let pdfDocument: any = undefined;
@@ -3924,26 +3915,26 @@ Mensaje del usuario: "${userQuery}"`;
         params.customSqlResult.length > 0
           ? params.customSqlResult.slice(0, 50)
           : params.activatedNodes.includes('puestos')
-          ? params.telemetry.detalles.puestos
-          : params.activatedNodes.includes('vacaciones')
-          ? params.telemetry.detalles.quienesSiguenVacaciones
-          : params.activatedNodes.includes('clientes')
-          ? params.telemetry.detalles.clientes
-          : params.activatedNodes.includes('accesos')
-          ? params.telemetry.detalles.controlesAcceso
-          : params.telemetry.detalles.minutasRecientes;
+            ? params.telemetry.detalles.puestos
+            : params.activatedNodes.includes('vacaciones')
+              ? params.telemetry.detalles.quienesSiguenVacaciones
+              : params.activatedNodes.includes('clientes')
+                ? params.telemetry.detalles.clientes
+                : params.activatedNodes.includes('accesos')
+                  ? params.telemetry.detalles.controlesAcceso
+                  : params.telemetry.detalles.minutasRecientes;
 
       const columns = rowsSource.length > 0 ? Object.keys(rowsSource[0]).slice(0, 6) : ['Concepto', 'Valor'];
       const rows =
         rowsSource.length > 0
           ? rowsSource.map((r: any) => columns.map((col) => String(r[col] ?? '')))
           : [
-              ['Puestos Activos', String(params.telemetry.kpis.puestosActivos)],
-              ['Empleados Activos', String(params.telemetry.kpis.empleadosActivos)],
-              ['Clientes Activos', String(params.telemetry.kpis.clientesActivos)],
-              ['Contratos Vigentes', String(params.telemetry.kpis.contratosActivos)],
-              ['Controles de Acceso IoT', String(params.telemetry.kpis.controlesAccesoTotal)],
-            ];
+            ['Puestos Activos', String(params.telemetry.kpis.puestosActivos)],
+            ['Empleados Activos', String(params.telemetry.kpis.empleadosActivos)],
+            ['Clientes Activos', String(params.telemetry.kpis.clientesActivos)],
+            ['Contratos Vigentes', String(params.telemetry.kpis.contratosActivos)],
+            ['Controles de Acceso IoT', String(params.telemetry.kpis.controlesAccesoTotal)],
+          ];
 
       pdfDocument = {
         filename: `PROLISEG_CATORCE_${Date.now()}.pdf`,
@@ -3987,8 +3978,8 @@ Mensaje del usuario: "${userQuery}"`;
         params.extraData && params.extraData.length > 0
           ? params.extraData
           : params.customSqlResult.length > 0
-          ? params.customSqlResult
-          : undefined,
+            ? params.customSqlResult
+            : undefined,
       pdfDocument,
       telemetryKpis: params.telemetry.kpis,
       activatedNodes: Array.from(new Set(params.activatedNodes)),
@@ -4977,7 +4968,7 @@ Mensaje del usuario: "${userQuery}"`;
   /**
    * Extrae la primera oracion hablada limpia para locucion instantanea humana
    */
-    public extractSpokenSnippet(text: string): string {
+  public extractSpokenSnippet(text: string): string {
     const clean = (text || '')
       .replace(/<div class="audit-pill-msg">[\s\S]*?<\/div>/gi, '')
       .replace(/<pre>[\s\S]*?<\/pre>/gi, '')
@@ -5094,7 +5085,7 @@ Mensaje del usuario: "${userQuery}"`;
         ultimo_prompt: userQuery,
       });
     } else {
-      await this.catorceBrain.clearWorkingMemory(user).catch(() => {});
+      await this.catorceBrain.clearWorkingMemory(user).catch(() => { });
     }
 
     this.catorceBrain.appendConversationTurn(user, userQuery, formatted.message, canal, ['accesos'], tools);
@@ -5391,7 +5382,7 @@ Devuelve UN SOLO JSON valido con esta estructura exacta (sin markdown ni emojis)
           };
         }
       }
-    } catch {}
+    } catch { }
 
     const fallbackClean = (rawLesson || '').trim();
     const isRule = /\b(siempre|nunca|cada vez|cuando|formato|responde|regla|debes)\b/i.test(fallbackClean);
@@ -5488,22 +5479,22 @@ Devuelve UN SOLO JSON valido con esta estructura exacta (sin markdown ni emojis)
       items.length === 0
         ? `${activeUserName}, aun no tengo reglas o aprendizajes personalizados activos${filterText ? ` sobre ${filterText}` : ''}. Puede enseñarme cualquiera diciendo por ejemplo "Catorce, aprende que..." o "Te voy a enseñar algo".`
         : `${activeUserName}, tengo ${items.length} aprendizajes activos en mi memoria` +
-          (filterText ? ` sobre ${filterText}` : '') +
-          ':\n' +
-          items
-            .slice(0, 8)
-            .map((it, i) => `${i + 1}. ${it.titulo}: ${it.contenido}`)
-            .join('\n');
+        (filterText ? ` sobre ${filterText}` : '') +
+        ':\n' +
+        items
+          .slice(0, 8)
+          .map((it, i) => `${i + 1}. ${it.titulo}: ${it.contenido}`)
+          .join('\n');
 
     this.catorceBrain.appendConversationTurn(user, userQuery, msg, canal, ['brain'], ['CATORCE-BRAIN:listLearnedKnowledge']);
     const voiceSummary =
       items.length === 0
         ? msg
         : `${activeUserName}, tengo ${items.length} aprendizajes activos. Los mas recientes son: ` +
-          items
-            .slice(0, 3)
-            .map((it) => it.contenido)
-            .join('. ');
+        items
+          .slice(0, 3)
+          .map((it) => it.contenido)
+          .join('. ');
     const audioUrl = await this.generateVoiceIfRequested(voiceSummary, canal);
 
     return {

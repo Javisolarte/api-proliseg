@@ -21,6 +21,7 @@ export class GeminiService {
   private readonly MAX_REQUESTS_PER_KEY = 2500;
   private readonly RESET_INTERVAL_MS = 24 * 60 * 60 * 1000;
   private readonly audioVoiceCache = new Map<string, string>(); // 24 horas
+  private readonly modelCooldownUntil = new Map<string, number>(); // Circuit breaker 3 min por modelo 503/404/timeout
 
   constructor() {
     this.initializeApiKeys();
@@ -237,12 +238,13 @@ export class GeminiService {
 
   private getModelFallbackOrder(): string[] {
     const configured = (process.env.GEMINI_FAST_MODEL || '').trim();
-    const candidates = [
-      configured,
-      'models/gemini-2.5-flash',
-      'models/gemini-3.1-flash-lite',
-    ].filter(Boolean);
-    return Array.from(new Set(candidates));
+    const base = Array.from(
+      new Set([configured, 'models/gemini-2.5-flash', 'models/gemini-3.1-flash-lite'].filter(Boolean)),
+    );
+    const now = Date.now();
+    const healthy = base.filter((m) => (this.modelCooldownUntil.get(m) || 0) <= now);
+    const cooling = base.filter((m) => (this.modelCooldownUntil.get(m) || 0) > now);
+    return [...healthy, ...cooling];
   }
 
   private isModelOverloadedOrMissingError(err: any): boolean {
@@ -271,9 +273,12 @@ export class GeminiService {
         return await fn(m);
       } catch (err: any) {
         lastError = err;
-        if (i < models.length - 1 && this.isModelOverloadedOrMissingError(err)) {
-          this.logger.warn(`⚠️ Modelo ${m} no disponible (${err?.status || err?.message?.slice(0, 70)}); cambiando automáticamente a ${models[i + 1]}...`);
-          continue;
+        if (this.isModelOverloadedOrMissingError(err)) {
+          this.modelCooldownUntil.set(m, Date.now() + 180_000);
+          if (i < models.length - 1) {
+            this.logger.warn(`⚠️ Modelo ${m} en cooldown 3m (${err?.status || err?.message?.slice(0, 60)}); usando ${models[i + 1]}...`);
+            continue;
+          }
         }
         throw err;
       }
@@ -343,13 +348,17 @@ export class GeminiService {
     for (let i = 0; i < models.length; i++) {
       const modelName = models[i];
       let emittedAny = false;
+      const modelGenConfig: Record<string, any> = {
+        ...generationConfig,
+        ...(modelName.includes('gemini-2.5') ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+      };
       try {
         const streamResult = await this.executeWithRetry(async (genAI) => {
           const model = genAI.getGenerativeModel(
             {
               model: modelName,
               ...(systemInstruction ? { systemInstruction } : {}),
-              generationConfig,
+              generationConfig: modelGenConfig,
             },
             { timeout: options?.timeoutMs ?? 9000 },
           );
@@ -366,9 +375,12 @@ export class GeminiService {
         return;
       } catch (err: any) {
         lastError = err;
-        if (!emittedAny && i < models.length - 1 && this.isModelOverloadedOrMissingError(err)) {
-          this.logger.warn(`⚠️ Stream en ${modelName} falló (${err?.message?.slice(0, 70)}); cambiando a ${models[i + 1]}...`);
-          continue;
+        if (!emittedAny && this.isModelOverloadedOrMissingError(err)) {
+          this.modelCooldownUntil.set(modelName, Date.now() + 180_000);
+          if (i < models.length - 1) {
+            this.logger.warn(`⚠️ Stream en ${modelName} falló (${err?.message?.slice(0, 70)}); cambiando a ${models[i + 1]}...`);
+            continue;
+          }
         }
         throw err;
       }

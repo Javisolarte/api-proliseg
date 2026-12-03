@@ -408,6 +408,60 @@ export class CatorceToolsService {
   }
 
   /**
+   * Poda dinámica de herramientas según intención/palabras de la consulta para acelerar la decisión de Gemini.
+   */
+  public getRelevantFunctionDeclarations(qNorm: string = ''): FunctionDeclaration[] {
+    const all = this.getFunctionDeclarations();
+    const q = (qNorm || '').toLowerCase();
+    if (!q) return all;
+
+    const coreNames = new Set([
+      'ejecutar_sql_consulta',
+      'controlar_puerta',
+      'crear_minuta_novedad',
+      'operacion_bd_prolicontrol',
+      'buscar_segundo_cerebro',
+    ]);
+    const selected = new Set<string>(coreNames);
+
+    const rules: Array<[RegExp, string[]]> = [
+      [/\b(alarma|alarmas|panico|sirena|panel|particion|monitoreo)\b/, ['gestionar_alarmas_y_panico']],
+      [/\b(cotizacion|cotizaciones|factura|facturas|facturacion|servicio|servicios|potencial|comercial)\b/, ['gestionar_comercial_y_facturacion']],
+      [/\b(contrato|contratos|cliente|clientes|nit)\b/, ['consultar_contrato', 'gestionar_comercial_y_facturacion']],
+      [/\b(nomina|salario|salarios|deduccion|deducciones|pago|pagos|hora extra|periodo)\b/, ['gestionar_nomina_y_salarios']],
+      [/\b(ronda|rondas|ruta|rutas|supervis|geocerca|asistencia|turno|turnos|relevo|guarda|puesto)\b/, ['gestionar_rondas_rutas_y_supervision']],
+      [/\b(radio|whatsapp|email|correo|notificacion|calendario|festivo|mensaje)\b/, ['gestionar_radio_y_comunicaciones']],
+      [/\b(visitante|visitantes|residente|residentes|lista|listas|placa|cedula|visita|visitas|sede)\b/, ['gestionar_visitantes_residentes_y_listas']],
+      [/\b(aspirante|memorando|capacitacion|empleo|empleado|contrato|renuncia|despido|talento)\b/, ['gestionar_talento_humano_y_memorandos', 'consultar_documentos_vencidos']],
+      [/\b(vencid|eps|arl|pension|curso|seguridad social|afiliacion)\b/, ['consultar_documentos_vencidos']],
+      [/\b(camara|camaras|desconectad|offline|iot|dispositivo)\b/, ['consultar_camaras_desconectadas']],
+      [/\b(inventario|stock|dotacion|comodato|proveedor|vehiculo|vehiculos|soat|tecnomecanica|moto)\b/, ['gestionar_inventario_dotaciones_y_vehiculos']],
+      [/\b(pqrs|pqrsf|queja|reclamo|encuesta|satisfaccion)\b/, ['gestionar_pqrsf_y_encuestas']],
+      [/\b(kpi|bi|ausentismo|cumplimiento|auditoria|reporte|informe|estadistica|job|flag|vps|servidor|documento)\b/, ['consultar_bi_reportes_y_sistema']],
+      [/\b(aprende|aprender|recuerda|regla|olvida|aprendido|memoria|corrige)\b/, ['aprender_conocimiento', 'olvidar_conocimiento', 'listar_conocimiento']],
+    ];
+
+    for (const [rx, names] of rules) {
+      if (rx.test(q)) {
+        for (const n of names) selected.add(n);
+      }
+    }
+
+    // Si la consulta es amplia o genérica (no coincidió ningún filtro específico), incluir herramientas frecuentes operativas
+    if (selected.size === coreNames.size) {
+      [
+        'consultar_camaras_desconectadas',
+        'consultar_documentos_vencidos',
+        'consultar_contrato',
+        'gestionar_rondas_rutas_y_supervision',
+        'consultar_bi_reportes_y_sistema',
+      ].forEach((n) => selected.add(n));
+    }
+
+    return all.filter((f) => selected.has(f.name));
+  }
+
+  /**
    * Ejecuta una llamada de herramienta invocada por Gemini Function Calling y actualiza el contexto de auditoria.
    */
   public async executeTool(
