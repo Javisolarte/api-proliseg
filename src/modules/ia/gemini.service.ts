@@ -235,8 +235,54 @@ export class GeminiService {
     }
   }
 
+  private getModelFallbackOrder(): string[] {
+    const configured = (process.env.GEMINI_FAST_MODEL || '').trim();
+    const candidates = [
+      configured,
+      'models/gemini-2.5-flash',
+      'models/gemini-3.1-flash-lite',
+    ].filter(Boolean);
+    return Array.from(new Set(candidates));
+  }
+
+  private isModelOverloadedOrMissingError(err: any): boolean {
+    const msg = String(err?.message || err || '').toLowerCase();
+    const status = err?.status;
+    return (
+      status === 503 ||
+      status === 404 ||
+      msg.includes('503') ||
+      msg.includes('404') ||
+      msg.includes('service unavailable') ||
+      msg.includes('high demand') ||
+      msg.includes('overloaded') ||
+      msg.includes('not found') ||
+      msg.includes('aborted') ||
+      msg.includes('timeout')
+    );
+  }
+
+  private async runWithModelFallback<T>(fn: (modelName: string) => Promise<T>): Promise<T> {
+    const models = this.getModelFallbackOrder();
+    let lastError: any;
+    for (let i = 0; i < models.length; i++) {
+      const m = models[i];
+      try {
+        return await fn(m);
+      } catch (err: any) {
+        lastError = err;
+        if (i < models.length - 1 && this.isModelOverloadedOrMissingError(err)) {
+          this.logger.warn(`⚠️ Modelo ${m} no disponible (${err?.status || err?.message?.slice(0, 70)}); cambiando automáticamente a ${models[i + 1]}...`);
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastError;
+  }
+
   /**
-   * 🧠 Ejecuta un prompt estructurado o conversacional con Gemini Flash Lite (~750ms) para respuesta tipo ChatGPT Live
+   * 🧠 Ejecuta un prompt estructurado o conversacional con Gemini (~750ms) con failover automático ante 503/404
    */
   public async generateStructuredOrNatural(
     prompt: string,
@@ -248,31 +294,34 @@ export class GeminiService {
       timeoutMs?: number;
     },
   ): Promise<string> {
-    const fastModel = (process.env.GEMINI_FAST_MODEL || 'models/gemini-3.1-flash-lite').trim();
-    const generationConfig: Record<string, any> = {
-      temperature: options?.temperature ?? 0.25,
-      maxOutputTokens: options?.maxOutputTokens ?? 900,
-    };
-    if (options?.jsonMode) {
-      generationConfig.responseMimeType = 'application/json';
-    }
-
-    const result = await this.executeWithRetry(async (genAI) => {
-      const model = genAI.getGenerativeModel(
-        {
-          model: fastModel,
-          ...(systemInstruction ? { systemInstruction } : {}),
-          generationConfig,
-        },
-        { timeout: options?.timeoutMs ?? 8000 },
-      );
-      return await model.generateContent(prompt);
+    return await this.runWithModelFallback(async (modelName) => {
+      const generationConfig: Record<string, any> = {
+        temperature: options?.temperature ?? 0.25,
+        maxOutputTokens: options?.maxOutputTokens ?? 900,
+      };
+      if (options?.jsonMode) {
+        generationConfig.responseMimeType = 'application/json';
+      }
+      if (modelName.includes('gemini-2.5')) {
+        generationConfig.thinkingConfig = { thinkingBudget: 0 };
+      }
+      const result = await this.executeWithRetry(async (genAI) => {
+        const model = genAI.getGenerativeModel(
+          {
+            model: modelName,
+            ...(systemInstruction ? { systemInstruction } : {}),
+            generationConfig,
+          },
+          { timeout: options?.timeoutMs ?? 12000 },
+        );
+        return await model.generateContent(prompt);
+      });
+      return result.response.text().trim();
     });
-    return result.response.text().trim();
   }
 
   /**
-   * ⚡ Transmite tokens en vivo desde Gemini Flash Lite (SSE / streaming de baja latencia)
+   * ⚡ Transmite tokens en vivo desde Gemini (SSE / streaming de baja latencia) con failover automático ante 503/404
    */
   public async *generateStream(
     prompt: string,
@@ -283,35 +332,52 @@ export class GeminiService {
       timeoutMs?: number;
     },
   ): AsyncGenerator<string> {
-    const fastModel = (process.env.GEMINI_FAST_MODEL || 'models/gemini-3.1-flash-lite').trim();
     const generationConfig: Record<string, any> = {
       temperature: options?.temperature ?? 0.25,
       maxOutputTokens: options?.maxOutputTokens ?? 450,
     };
 
-    const streamResult = await this.executeWithRetry(async (genAI) => {
-      const model = genAI.getGenerativeModel(
-        {
-          model: fastModel,
-          ...(systemInstruction ? { systemInstruction } : {}),
-          generationConfig,
-        },
-        { timeout: options?.timeoutMs ?? 9000 },
-      );
-      return await model.generateContentStream(prompt);
-    });
+    const models = this.getModelFallbackOrder();
+    let lastError: any;
 
-    for await (const chunk of streamResult.stream) {
-      const delta = chunk.text();
-      if (delta) {
-        yield delta;
+    for (let i = 0; i < models.length; i++) {
+      const modelName = models[i];
+      let emittedAny = false;
+      try {
+        const streamResult = await this.executeWithRetry(async (genAI) => {
+          const model = genAI.getGenerativeModel(
+            {
+              model: modelName,
+              ...(systemInstruction ? { systemInstruction } : {}),
+              generationConfig,
+            },
+            { timeout: options?.timeoutMs ?? 9000 },
+          );
+          return await model.generateContentStream(prompt);
+        });
+
+        for await (const chunk of streamResult.stream) {
+          const delta = chunk.text();
+          if (delta) {
+            emittedAny = true;
+            yield delta;
+          }
+        }
+        return;
+      } catch (err: any) {
+        lastError = err;
+        if (!emittedAny && i < models.length - 1 && this.isModelOverloadedOrMissingError(err)) {
+          this.logger.warn(`⚠️ Stream en ${modelName} falló (${err?.message?.slice(0, 70)}); cambiando a ${models[i + 1]}...`);
+          continue;
+        }
+        throw err;
       }
     }
+    if (lastError) throw lastError;
   }
 
   /**
-   * 🔧 Ejecuta un turno con Gemini Native Function Calling + streaming en vivo de la respuesta final.
-   * Permite que CATORCE llame herramientas (SQL auto-corregible, puertas IoT, minutas, CRUD) y transmita tokens en una sola sesión.
+   * 🔧 Ejecuta un turno con Gemini Native Function Calling + streaming en vivo con failover automático entre modelos ante 503/404.
    */
   public async runToolLoop(params: {
     prompt: string;
@@ -325,90 +391,95 @@ export class GeminiService {
     onToolStart?: (toolName: string) => void;
     onDelta?: (delta: string) => void;
   }): Promise<{ text: string; toolCallsCount: number }> {
-    const fastModel = (process.env.GEMINI_FAST_MODEL || 'models/gemini-3.1-flash-lite').trim();
     const maxIter = Math.max(1, Math.min(params.maxIterations ?? 4, 6));
 
-    return await this.executeWithRetry(async (genAI) => {
-      const model = genAI.getGenerativeModel(
-        {
-          model: fastModel,
-          ...(params.systemInstruction ? { systemInstruction: params.systemInstruction } : {}),
-          tools: [{ functionDeclarations: params.functionDeclarations }],
-          generationConfig: {
-            temperature: params.temperature ?? 0.25,
-            maxOutputTokens: params.maxOutputTokens ?? 600,
+    return await this.runWithModelFallback(async (modelName) => {
+      const genConfig: Record<string, any> = {
+        temperature: params.temperature ?? 0.25,
+        maxOutputTokens: params.maxOutputTokens ?? 600,
+      };
+      if (modelName.includes('gemini-2.5')) {
+        genConfig.thinkingConfig = { thinkingBudget: 0 };
+      }
+      return await this.executeWithRetry(async (genAI) => {
+        const model = genAI.getGenerativeModel(
+          {
+            model: modelName,
+            ...(params.systemInstruction ? { systemInstruction: params.systemInstruction } : {}),
+            tools: [{ functionDeclarations: params.functionDeclarations }],
+            generationConfig: genConfig,
           },
-        },
-        { timeout: params.timeoutMs ?? 9000 },
-      );
-
-      const chat = model.startChat();
-      let nextMessage: string | Array<string | Part> = params.prompt;
-      let totalText = '';
-      let toolCallsCount = 0;
-
-      for (let step = 0; step < maxIter; step++) {
-        let calls: Array<{ name: string; args: object }> | undefined;
-        let stepText = '';
-
-        if (params.onDelta) {
-          const streamRes = await chat.sendMessageStream(nextMessage);
-          for await (const chunk of streamRes.stream) {
-            let chunkText = '';
-            try {
-              chunkText = chunk.text();
-            } catch {}
-            if (chunkText) {
-              stepText += chunkText;
-              params.onDelta(chunkText);
-            }
-          }
-          const finalResp = await streamRes.response;
-          calls = finalResp.functionCalls();
-          if (!stepText) {
-            try {
-              stepText = finalResp.text() || '';
-            } catch {}
-          }
-        } else {
-          const res = await chat.sendMessage(nextMessage);
-          calls = res.response.functionCalls();
-          try {
-            stepText = res.response.text() || '';
-          } catch {}
-        }
-
-        if (stepText) {
-          totalText = totalText ? `${totalText}\n${stepText}`.trim() : stepText;
-        }
-
-        if (!calls || calls.length === 0) {
-          return { text: totalText.trim(), toolCallsCount };
-        }
-
-        toolCallsCount += calls.length;
-        const toolResults = await Promise.all(
-          calls.map(async (call) => {
-            params.onToolStart?.(call.name);
-            let output: Record<string, any>;
-            try {
-              output = await params.executeTool(call.name, (call.args as Record<string, any>) || {});
-            } catch (err: any) {
-              output = { ok: false, error: err?.message || 'Error ejecutando herramienta' };
-            }
-            return {
-              functionResponse: {
-                name: call.name,
-                response: output,
-              },
-            } as Part;
-          }),
+          { timeout: Math.max(params.timeoutMs ?? 14000, 14000) },
         );
 
-        nextMessage = toolResults;
-      }
+        const chat = model.startChat();
+        let nextMessage: string | Array<string | Part> = params.prompt;
+        let totalText = '';
+        let toolCallsCount = 0;
 
-      return { text: totalText.trim(), toolCallsCount };
+        for (let step = 0; step < maxIter; step++) {
+          let calls: Array<{ name: string; args: object }> | undefined;
+          let stepText = '';
+
+          if (params.onDelta) {
+            const streamRes = await chat.sendMessageStream(nextMessage);
+            for await (const chunk of streamRes.stream) {
+              let chunkText = '';
+              try {
+                chunkText = chunk.text();
+              } catch {}
+              if (chunkText) {
+                stepText += chunkText;
+                params.onDelta(chunkText);
+              }
+            }
+            const finalResp = await streamRes.response;
+            calls = finalResp.functionCalls();
+            if (!stepText) {
+              try {
+                stepText = finalResp.text() || '';
+              } catch {}
+            }
+          } else {
+            const res = await chat.sendMessage(nextMessage);
+            calls = res.response.functionCalls();
+            try {
+              stepText = res.response.text() || '';
+            } catch {}
+          }
+
+          if (stepText) {
+            totalText = totalText ? `${totalText}\n${stepText}`.trim() : stepText;
+          }
+
+          if (!calls || calls.length === 0) {
+            return { text: totalText.trim(), toolCallsCount };
+          }
+
+          toolCallsCount += calls.length;
+          const toolResults = await Promise.all(
+            calls.map(async (call) => {
+              params.onToolStart?.(call.name);
+              let output: Record<string, any>;
+              try {
+                output = await params.executeTool(call.name, (call.args as Record<string, any>) || {});
+              } catch (err: any) {
+                output = { ok: false, error: err?.message || 'Error ejecutando herramienta' };
+              }
+              return {
+                functionResponse: {
+                  name: call.name,
+                  response: output,
+                },
+              } as Part;
+            }),
+          );
+
+          nextMessage = toolResults;
+        }
+
+        return { text: totalText.trim(), toolCallsCount };
+      });
     });
   }
 
@@ -556,6 +627,15 @@ export class GeminiService {
 
         if (isKeyOrQuotaError) {
           this.rotateToNextKey(errorMessage);
+          continue;
+        }
+
+        const isTransientNetwork =
+          errorMessage.includes('ETIMEDOUT') ||
+          errorMessage.includes('ECONNRESET') ||
+          errorMessage.includes('fetch failed');
+        if (isTransientNetwork && attempt < maxRetries - 1) {
+          await new Promise((r) => setTimeout(r, 250));
           continue;
         }
 

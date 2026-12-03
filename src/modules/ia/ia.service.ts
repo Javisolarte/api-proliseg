@@ -1730,6 +1730,27 @@ ${linesPruebas}
         };
       }
 
+const isShortNameQuestion =
+  /\b(como te llamas|cual es tu nombre|tu nombre|como es tu nombre|quien habla|como te dicen)\b/i.test(qNorm) &&
+  !/\b(que haces|para que sirves|presentate|modulos|servicios|funciones|cuentame de ti)\b/i.test(qNorm);
+
+if (isShortNameQuestion) {
+  const shortNameMsg = `${vocativeCtrl.includeThisTurn ? `${activeUserName}, ` : ''}soy CATORCE, también puede decirme 14, la Inteligencia Artificial Central y Segundo Cerebro de PROLISEG LTDA en Prolicontrol. ¿En qué le puedo colaborar?`;
+  const audioUrl = await this.generateVoiceIfRequested(shortNameMsg, canal);
+  this.catorceBrain.appendConversationTurn(user, userQuery, shortNameMsg, canal, ['core', 'brain'], ['CATORCE-CORE:nameReply']);
+  return {
+    ok: true,
+    assistant: 'CATORCE',
+    actionExecuted: 'IDENTIDAD_CATORCE',
+    activatedNodes: ['core', 'brain'],
+    toolsUsed: ['CATORCE-CORE:nameReply'],
+    message: shortNameMsg,
+    audioUrl,
+    audioDataUrl: audioUrl,
+    latencyMs: Date.now() - startTime,
+  };
+}
+
 const isPresentationIntent = /\b(presentate|quien eres|quien sos|que eres|que haces|presentate por favor|cuentame de ti|presentacion|cual es tu funcion|para que sirves)\b/i.test(qNorm);
 
       if (isPresentationIntent) {
@@ -4141,7 +4162,13 @@ Mensaje del usuario: "${userQuery}"`;
 
     // 2. Mensajes sobre novedades o minutas
     if (/\b(novedad|minuta|incidente|reporte)\b/i.test(qNorm)) {
-      return `${userLabel}, para asentar la novedad con precision en la minuta oficial de Prolicontrol, confirme a que puesto o edificio corresponde.`;
+      const resolvedPuesto = telemetry?.detalles?.puestos
+        ? this.catorceBrain.resolveQueryEntitiesAndContext(query, undefined, telemetry)?.resolvedPuesto
+        : undefined;
+      if (resolvedPuesto?.nombre) {
+        return `${userLabel}, tengo ubicado el puesto ${resolvedPuesto.nombre}. Indíqueme cuál es la novedad exacta que desea registrar en la minuta.`;
+      }
+      return `${userLabel}, para asentar la novedad con precision en la minuta oficial de Prolicontrol, confirme a que puesto o edificio corresponde y el detalle de la novedad.`;
     }
 
     // 2b. Mensajes sobre contratos
@@ -4149,7 +4176,11 @@ Mensaje del usuario: "${userQuery}"`;
       return `${userLabel}, para consultar los detalles de un contrato en Prolicontrol, por favor indíqueme el nombre del cliente o puesto correspondiente.`;
     }
 
-    // 3. Saludos o consultas generales de estado
+    // 3. Identidad y saludos
+    if (/\b(como te llamas|cual es tu nombre|tu nombre|quien eres|quien sos|presentate)\b/i.test(qNorm)) {
+      return `Soy CATORCE (también me puede llamar 14), la Inteligencia Artificial Central de PROLISEG LTDA en Prolicontrol. ¿En qué le puedo colaborar, ${userLabel}?`;
+    }
+
     if (/\b(hola|buenos dias|buenas tardes|buenas noches|como estas|como esta|estado general|como van)\b/i.test(qNorm)) {
       return `Hola ${userLabel}, le reporto que Prolicontrol opera normalmente con ${k.puestosActivos || 111} puestos y ${k.empleadosActivos || 408} empleados activos. En que le puedo colaborar en este momento?`;
     }

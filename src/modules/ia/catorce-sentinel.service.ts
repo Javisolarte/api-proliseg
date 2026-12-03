@@ -84,30 +84,59 @@ export class CatorceSentinelService implements OnModuleInit {
     try {
       const hace24h = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
 
-      const [devicesRes, puestosRes, empleadosRes, minutasCritRes, eventosLlamadasRes, webrtcReachable] = await Promise.all([
+      const [devicesResInitial, puestosRes, empleadosRes, minutasCritRes, webrtcReachable] = await Promise.all([
         admin
           .from('dispositivos_iot')
-          .select('id, nombre_identificador, ip_direccion, estado, apertura_desde_app, configuracion_tecnica, puesto:puestos_trabajo(nombre)'),
-        admin.from('puestos_trabajo').select('id', { count: 'exact', head: true }).eq('activo', true),
+          .select('id, nombre_identificador, ip_direccion, estado, puesto_id, apertura_desde_app, configuracion_tecnica'),
+        admin.from('puestos_trabajo').select('id, nombre', { count: 'exact' }).eq('activo', true),
         admin.from('empleados').select('id', { count: 'exact', head: true }).eq('activo', true),
         admin
           .from('minutas')
           .select('id', { count: 'exact', head: true })
           .gte('created_at', hace24h)
           .or('nivel_riesgo.eq.alto,nivel_riesgo.eq.critico'),
-        admin
-          .from('dispositivos_eventos_historico')
-          .select('id', { count: 'exact', head: true })
-          .gte('timestamp', hace24h)
-          .then((r) => r, () => ({ count: 0 } as any)),
         this.probeTcpHost('servidor.proliseg.com', 443, 1800),
       ]);
 
+      let devicesRes = devicesResInitial;
+      if (devicesRes.error) {
+        this.logger.warn(`⚠️ Reintentando dispositivos_iot secuencialmente tras aviso: ${devicesRes.error.message}`);
+        await new Promise((r) => setTimeout(r, 150));
+        devicesRes = await admin
+          .from('dispositivos_iot')
+          .select('id, nombre_identificador, ip_direccion, estado, puesto_id, apertura_desde_app, configuracion_tecnica');
+        if (devicesRes.error) {
+          devicesRes = await admin
+            .from('dispositivos_iot')
+            .select('id, nombre_identificador, ip_direccion, estado, puesto_id, apertura_desde_app') as any;
+        }
+      }
+
+      // Contar eventos recientes en tabla histórica con timeout corto y sin bloquear la ráfaga principal
+      let llamadasEventos24h = 0;
+      try {
+        const evRes: any = await Promise.race([
+          admin
+            .from('dispositivos_eventos_historico')
+            .select('id', { count: 'estimated', head: true })
+            .gte('timestamp', hace24h),
+          new Promise((resolve) => setTimeout(() => resolve({ count: 0 }), 2000)),
+        ]);
+        llamadasEventos24h = evRes?.count || 0;
+      } catch {}
+
+      const devicesQueryFailed = Boolean(devicesRes.error);
       if (devicesRes.error) {
         this.logger.warn(`⚠️ Error consultando dispositivos_iot en verificación diaria: ${devicesRes.error.message}`);
       }
 
-      const devices = devicesRes.data || [];
+      const puestoNameMap = new Map<number, string>(
+        ((puestosRes.data as any[]) || []).map((p: any) => [Number(p.id), String(p.nombre || '')]),
+      );
+      const devices = (devicesRes.data || []).map((d: any) => ({
+        ...d,
+        puesto: d.puesto || (d.puesto_id ? { nombre: puestoNameMap.get(Number(d.puesto_id)) || '' } : null),
+      }));
       const totalDevices = devices.length;
       const accessControls = devices.filter(
         (d: any) => !String(d.configuracion_tecnica?.tipo || '').toLowerCase().includes('camara'),
@@ -124,10 +153,9 @@ export class CatorceSentinelService implements OnModuleInit {
       const intercomDevices = devices.filter(
         (d: any) => Boolean(d.apertura_desde_app) || Boolean(d.ip_direccion),
       );
-      const puestosActivos = puestosRes.count || 112;
+      const puestosActivos = puestosRes.count ?? (puestosRes.data?.length || 112);
       const empleadosActivos = empleadosRes.count || 438;
       const novedadesCriticas = minutasCritRes.count || 0;
-      const llamadasEventos24h = eventosLlamadasRes?.count || 0;
 
       const overallStatus: DailyVerificationReport['overallStatus'] =
         totalDevices === 0
@@ -186,7 +214,9 @@ export class CatorceSentinelService implements OnModuleInit {
         detailedSummary,
       };
 
-      this.latestDailyReport = report;
+      if (!devicesQueryFailed && totalDevices > 0) {
+        this.latestDailyReport = report;
+      }
       return report;
     } catch (err: any) {
       this.logger.warn(`Aviso en verificación diaria: ${err.message}`);

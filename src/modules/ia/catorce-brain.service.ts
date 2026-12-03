@@ -606,10 +606,18 @@ export class CatorceBrainService {
     const empleados = empleadosRes.data || [];
     const clientes = clientesRes.data || [];
     const contratos = contratosRes.data || [];
-    if (dispositivosRes.error) {
-      this.logger.warn(`⚠️ Error consultando dispositivos_iot en telemetría: ${dispositivosRes.error.message}`);
+    let dispositivosResSafe = dispositivosRes;
+    if (dispositivosResSafe.error) {
+      this.logger.warn(`⚠️ Reintentando dispositivos_iot en telemetría tras aviso: ${dispositivosResSafe.error.message}`);
+      await new Promise((r) => setTimeout(r, 150));
+      dispositivosResSafe = await admin
+        .from('dispositivos_iot')
+        .select('id, nombre_identificador, ip_direccion, estado, puesto_id, apertura_desde_app, configuracion_tecnica');
     }
-    const dispositivos = dispositivosRes.data || [];
+    if (dispositivosResSafe.error) {
+      this.logger.warn(`⚠️ Error consultando dispositivos_iot en telemetría: ${dispositivosResSafe.error.message}`);
+    }
+    const dispositivos = dispositivosResSafe.data || [];
     const vacaciones = vacacionesRes.data || [];
     const minutasRecientes = minutasHoyRes.data || [];
     const epsList = epsRes.data || [];
@@ -693,7 +701,7 @@ export class CatorceBrainService {
       subAgents: this.subAgents,
       auditoriaReciente: recentAuditsRes || [],
     };
-    if (!dispositivosRes.error) {
+    if (!dispositivosResSafe.error && dispositivos.length > 0) {
       this.telemetryCache = { data: telemetryResult, expiresAt: Date.now() + 60_000 };
     }
     return telemetryResult;
@@ -1335,7 +1343,7 @@ ${contenido}
       if (cleanPuestoTarget.length >= 3) {
         const ranked = (allPuestos || [])
           .map((p: any) => ({ p, score: fuzzyScoreText(cleanPuestoTarget, p.nombre || '') }))
-          .filter((x) => x.score >= 7.5)
+          .filter((x) => x.score >= 7.2)
           .sort((a, b) => b.score - a.score);
         if (ranked.length > 0) {
           matchedPuesto = ranked[0].p;
@@ -2897,7 +2905,7 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
     resolvedCliente?: { id: number; nombre_empresa: string };
   } {
     const qClean = stripAccentsLower(userQuery);
-    const stopRegex = /\b(catorce|14|oye|hola|por|favor|abre|abrir|cierra|cerrar|reiniciar|reinicia|puerta|puertas|acceso|puesto|puestos|edificio|conjunto|sede|cliente|clientes|contrato|minuta|novedad|pon|ponle|registra|dime|cual|como|esta|ese|esa|eso|ahi|alli|el|la|los|las|de|del|en|a|un|una|su|sus|lo|la|me|te)\b/gi;
+    const stopRegex = /\b(catorce|14|oye|hola|por|favor|abre|abrir|cierra|cerrar|reiniciar|reinicia|puerta|puertas|acceso|puesto|puestos|edificio|conjunto|sede|cliente|clientes|contrato|minuta|novedad|pon|ponle|dar|agregar|agrega|anotar|hacer|generar|reportar|registra|dime|cual|como|esta|ese|esa|eso|ahi|alli|el|la|los|las|de|del|al|para|en|a|un|una|su|sus|lo|me|te)\b/gi;
     const entityFragment = qClean.replace(stopRegex, ' ').replace(/\s+/g, ' ').trim();
 
     const puestos: any[] = telemetry?.detalles?.puestos || [];
@@ -2912,7 +2920,7 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
     if (entityFragment.length >= 3) {
       const bestPuesto = puestos
         .map((p: any) => ({ p, score: fuzzyScoreText(entityFragment, `${p.nombre || ''} ${p.ciudad || ''}`) }))
-        .filter((x) => x.score >= 8.2)
+        .filter((x) => x.score >= 7.2)
         .sort((a, b) => b.score - a.score)[0];
       if (bestPuesto) {
         resolvedPuesto = { id: Number(bestPuesto.p.id), nombre: bestPuesto.p.nombre };
@@ -2923,7 +2931,7 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
           const pName = puestoNameById.get(Number(d.puesto_id)) || '';
           return { d, pName, score: fuzzyScoreText(entityFragment, `${d.nombre || ''} ${pName} ${d.ip || ''}`) };
         })
-        .filter((x) => x.score >= 8.2)
+        .filter((x) => x.score >= 7.2)
         .sort((a, b) => b.score - a.score)[0];
       if (bestDev) {
         resolvedDevice = { id: bestDev.d.id, nombre: bestDev.d.nombre, ip: bestDev.d.ip, puesto: bestDev.pName };
@@ -2931,7 +2939,7 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
 
       const bestCli = clientes
         .map((c: any) => ({ c, score: fuzzyScoreText(entityFragment, `${c.nombre_empresa || ''} ${c.nit || ''}`) }))
-        .filter((x) => x.score >= 8.2)
+        .filter((x) => x.score >= 7.2)
         .sort((a, b) => b.score - a.score)[0];
       if (bestCli) {
         resolvedCliente = { id: Number(bestCli.c.id), nombre_empresa: bestCli.c.nombre_empresa };
