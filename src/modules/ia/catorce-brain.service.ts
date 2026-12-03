@@ -7,6 +7,16 @@ import * as path from 'path';
 import * as os from 'os';
 import * as net from 'net';
 import * as crypto from 'crypto';
+import { fuzzyScoreText, stripAccentsLower } from './catorce-nlp.util';
+
+export interface SessionEntityContext {
+  lastPuesto?: { id: number; nombre: string };
+  lastDevice?: { id: any; nombre: string; ip?: string; puesto?: string };
+  lastEmpleado?: { id: number; nombre_completo: string; cedula?: string };
+  lastCliente?: { id: number; nombre_empresa: string };
+  lastAction?: string;
+  updatedAt: number;
+}
 
 export interface SubAgentDefinition {
   id: string;
@@ -21,7 +31,14 @@ export interface SubAgentDefinition {
 @Injectable()
 export class CatorceBrainService {
   private inMemoryWorkingMemory = new Map<number, any>();
+  private workingMemoryHydratedUsers = new Set<number>();
+  private sessionEntityContextMap = new Map<number, SessionEntityContext>();
+  private activeDirectivesCache = new Map<number, { data: { globalRules: string[]; playbooks: string[]; userPreferences: string[]; resolvedPatterns: string[] }; expiresAt: number }>();
+  private learnedPatternsCache = new Set<string>();
   private telemetryCache: { data: any; expiresAt: number } | null = null;
+  private telemetryInFlight: Promise<any> | null = null;
+  private preferredSqlRpc: 'exec_sql' | 'execute_sql' | 'none' | null = null;
+  private queryEmbeddingCache = new Map<string, { vec: number[]; expiresAt: number }>();
   private corporateFilesCache: { docs: Array<{ codigo_documento: string; titulo: string; categoria: string; ruta_archivo: string; resumen: string; fragmento: string; contentLower: string }>; expiresAt: number } | null = null;
   private corporateDbDocsCache: { docs: Array<any>; expiresAt: number } | null = null;
 
@@ -54,6 +71,7 @@ export class CatorceBrainService {
     this.telemetryCache = null;
     this.corporateDbDocsCache = null;
     this.corporateFilesCache = null;
+    this.activeDirectivesCache.clear();
   }
 
   public normalizeBrainText(text: string): string {
@@ -293,6 +311,7 @@ export class CatorceBrainService {
     }
 
     await this.syncLocalProlisegBrainFiles();
+    this.backfillMissingBrainEmbeddings(6).catch(() => {});
   }
 
   /**
@@ -385,26 +404,58 @@ export class CatorceBrainService {
     return { indexed, totalFiles: mdFiles.length };
   }
 
+  private isMissingRpcError(err: any): boolean {
+    const code = String(err?.code || '');
+    const msg = String(err?.message || err || '');
+    return code === 'PGRST202' || code === '42883' || /could not find the function|function .* does not exist/i.test(msg);
+  }
+
   /**
-   * ⚡ Ejecuta SQL de forma segura intentando exec_sql, execute_sql y fallback directo a Supabase
+   * ⚡ Ejecuta SQL devolviendo filas y error real de PostgreSQL (permite auto-corrección de SQL en Function Calling)
    */
-  public async runSql<T = any>(sql: string): Promise<T[]> {
+  public async runSqlWithError<T = any>(sql: string): Promise<{ rows: T[]; error?: string }> {
     const admin = this.supabase.getSupabaseAdminClient();
     const trimmed = sql.trim().replace(/;$/, '');
+    let lastError: string | undefined;
 
-    try {
-      const { data, error } = await admin.rpc('exec_sql', { query: trimmed });
-      if (!error && data !== null && data !== undefined) {
-        return Array.isArray(data) ? data : [data];
+    if (this.preferredSqlRpc === null || this.preferredSqlRpc === 'exec_sql') {
+      try {
+        const { data, error } = await admin.rpc('exec_sql', { query: trimmed });
+        if (!error && data !== null && data !== undefined) {
+          this.preferredSqlRpc = 'exec_sql';
+          return { rows: Array.isArray(data) ? data : [data] };
+        }
+        if (error && !this.isMissingRpcError(error)) {
+          this.preferredSqlRpc = 'exec_sql';
+          lastError = error.message;
+          this.logger.debug(`runSql(exec_sql) aviso: ${error.message}`);
+          return { rows: [], error: lastError };
+        } else if (error && this.isMissingRpcError(error)) {
+          this.preferredSqlRpc = null;
+        }
+      } catch (e: any) {
+        lastError = e?.message;
       }
-    } catch {}
+    }
 
-    try {
-      const { data: data2, error: error2 } = await admin.rpc('execute_sql', { query: trimmed });
-      if (!error2 && data2 !== null && data2 !== undefined) {
-        return Array.isArray(data2) ? data2 : [data2];
+    if (this.preferredSqlRpc === null || this.preferredSqlRpc === 'execute_sql') {
+      try {
+        const { data: data2, error: error2 } = await admin.rpc('execute_sql', { query: trimmed });
+        if (!error2 && data2 !== null && data2 !== undefined) {
+          this.preferredSqlRpc = 'execute_sql';
+          return { rows: Array.isArray(data2) ? data2 : [data2] };
+        }
+        if (error2 && !this.isMissingRpcError(error2)) {
+          this.preferredSqlRpc = 'execute_sql';
+          lastError = error2.message;
+          return { rows: [], error: lastError };
+        } else if (error2 && this.isMissingRpcError(error2)) {
+          this.preferredSqlRpc = 'none';
+        }
+      } catch (e: any) {
+        lastError = e?.message;
       }
-    } catch {}
+    }
 
     // Fallback inteligente para SELECT sobre tablas públicas (empleados, eps, fondos_pension, etc.)
     const selectMatch = trimmed.match(/^SELECT\s+([\s\S]+?)\s+FROM\s+([a-zA-Z0-9_\.]+)(?:\s+WHERE\s+([\s\S]+?))?(?:\s+ORDER\s+BY\s+[\s\S]+?)?(?:\s+LIMIT\s+(\d+))?$/i);
@@ -424,19 +475,29 @@ export class CatorceBrainService {
               const m = new Date(e.fecha_nacimiento).getUTCMonth() + 1;
               return m === targetMonth;
             });
-            return filtered.slice(0, limit) as any;
+            return { rows: filtered.slice(0, limit) as any };
           }
         }
 
         // Consultas generales directas a Supabase
-        const { data: tableData } = await admin.from(rawTable).select('*').limit(limit);
-        if (tableData) return tableData as any;
+        const { data: tableData, error: tblErr } = await admin.from(rawTable).select('*').limit(limit);
+        if (tableData) return { rows: tableData as any };
+        if (tblErr) lastError = tblErr.message;
       } catch (err: any) {
+        lastError = err.message;
         this.logger.warn(`Fallback SQL aviso: ${err.message}`);
       }
     }
 
-    return [];
+    return { rows: [], error: lastError };
+  }
+
+  /**
+   * ⚡ Ejecuta SQL de forma segura intentando exec_sql, execute_sql y fallback directo a Supabase
+   */
+  public async runSql<T = any>(sql: string): Promise<T[]> {
+    const res = await this.runSqlWithError<T>(sql);
+    return res.rows;
   }
 
   /**
@@ -448,6 +509,18 @@ export class CatorceBrainService {
     if (this.telemetryCache && this.telemetryCache.expiresAt > now) {
       return this.telemetryCache.data;
     }
+
+    if (this.telemetryInFlight) {
+      return this.telemetryInFlight;
+    }
+
+    this.telemetryInFlight = this.fetchRealtimeBrainTelemetry(user).finally(() => {
+      this.telemetryInFlight = null;
+    });
+    return this.telemetryInFlight;
+  }
+
+  private async fetchRealtimeBrainTelemetry(user?: any) {
 
     const admin = this.supabase.getSupabaseAdminClient();
 
@@ -533,6 +606,9 @@ export class CatorceBrainService {
     const empleados = empleadosRes.data || [];
     const clientes = clientesRes.data || [];
     const contratos = contratosRes.data || [];
+    if (dispositivosRes.error) {
+      this.logger.warn(`⚠️ Error consultando dispositivos_iot en telemetría: ${dispositivosRes.error.message}`);
+    }
     const dispositivos = dispositivosRes.data || [];
     const vacaciones = vacacionesRes.data || [];
     const minutasRecientes = minutasHoyRes.data || [];
@@ -542,13 +618,15 @@ export class CatorceBrainService {
     const turnosList = turnosRes.data || [];
     const reemplazosList = turnosReemplazosRes.data || [];
 
-    const controlesAcceso = dispositivos.filter((d: any) => {
-      const tipo = String(d.configuracion_tecnica?.tipo || 'control_acceso').toLowerCase();
-      return tipo.includes('acceso') || tipo.includes('biometrico') || tipo.includes('puerta') || Boolean(d.ip_direccion);
-    });
+    const camaras = dispositivos.filter((d: any) =>
+      String(d.configuracion_tecnica?.tipo || '').toLowerCase().includes('camara'),
+    );
+    const soloControlesAcceso = dispositivos.filter(
+      (d: any) => !String(d.configuracion_tecnica?.tipo || '').toLowerCase().includes('camara'),
+    );
 
     const dispositivosOnline = dispositivos.filter(
-      (d: any) => d.estado === 'operativo' || d.configuracion_tecnica?.esta_online !== false,
+      (d: any) => d.estado === 'operativo' && d.configuracion_tecnica?.esta_online !== false,
     );
 
     const totalBrainDocs = brainDocsCount?.[0]?.total || 45;
@@ -573,7 +651,9 @@ export class CatorceBrainService {
         clientesActivos: clientes.length,
         contratosActivos: contratos.length,
         guardasContratadosTotal: contratos.reduce((acc: number, c: any) => acc + (Number(c.guardas_activos) || 0), 0),
-        controlesAccesoTotal: controlesAcceso.length,
+        dispositivosIotTotal: dispositivos.length,
+        controlesAccesoTotal: soloControlesAcceso.length,
+        camarasTotal: camaras.length,
         dispositivosOnline: dispositivosOnline.length,
         vacacionesRegistradas: vacaciones.length,
         proximosVacacionesCount: proximasVacaciones.length,
@@ -589,15 +669,16 @@ export class CatorceBrainService {
         puestos: puestos.map((p: any) => ({ id: p.id, nombre: p.nombre, ciudad: p.ciudad, cliente_id: p.cliente_id })),
         clientes: clientes.map((c: any) => ({ id: c.id, nombre_empresa: c.nombre_empresa, nit: c.nit, contacto: c.contacto })),
         contratos: contratos.slice(0, 50),
-        controlesAcceso: controlesAcceso.map((d: any) => ({
+        controlesAcceso: dispositivos.map((d: any) => ({
           id: d.id,
           nombre: d.nombre_identificador,
           ip: d.ip_direccion,
           estado: d.estado,
+          tipo: d.configuracion_tecnica?.tipo || 'control_acceso',
           marca: d.configuracion_tecnica?.marca || 'Hikvision/Dahua',
           modelo: d.configuracion_tecnica?.modelo || 'Terminal Biométrico',
           estadoPuerta: d.configuracion_tecnica?.estado_puerta || 'Cerrada / Asegurada',
-          online: d.estado === 'operativo',
+          online: d.estado === 'operativo' && d.configuracion_tecnica?.esta_online !== false,
           puesto_id: d.puesto_id,
         })),
         vacacionesActuales: vacaciones.slice(0, 10),
@@ -612,12 +693,94 @@ export class CatorceBrainService {
       subAgents: this.subAgents,
       auditoriaReciente: recentAuditsRes || [],
     };
-    this.telemetryCache = { data: telemetryResult, expiresAt: Date.now() + 45_000 };
+    if (!dispositivosRes.error) {
+      this.telemetryCache = { data: telemetryResult, expiresAt: Date.now() + 60_000 };
+    }
     return telemetryResult;
   }
 
+  private parseEmbeddingVector(raw: any): number[] {
+    if (Array.isArray(raw)) {
+      return raw.map(Number).filter((n) => Number.isFinite(n));
+    }
+    if (typeof raw === 'string' && raw.trim().startsWith('[')) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed.map(Number).filter((n) => Number.isFinite(n));
+      } catch {}
+    }
+    return [];
+  }
+
+  private cosineSimilarity(a: number[], b: number[]): number {
+    const len = Math.min(a.length, b.length);
+    if (len < 8) return 0;
+    let dot = 0;
+    let na = 0;
+    let nb = 0;
+    for (let i = 0; i < len; i++) {
+      dot += a[i] * b[i];
+      na += a[i] * a[i];
+      nb += b[i] * b[i];
+    }
+    const denom = Math.sqrt(na) * Math.sqrt(nb);
+    return denom > 0 ? dot / denom : 0;
+  }
+
+  private async getQueryEmbeddingFast(query: string): Promise<number[]> {
+    const key = this.normalizeBrainText(query).slice(0, 180);
+    if (!key) return [];
+    const now = Date.now();
+    const cached = this.queryEmbeddingCache.get(key);
+    if (cached && cached.expiresAt > now) {
+      return cached.vec;
+    }
+    try {
+      const vec = await Promise.race([
+        this.gemini.generateEmbedding(query),
+        new Promise<number[]>((resolve) => setTimeout(() => resolve([]), 1200)),
+      ]);
+      if (Array.isArray(vec) && vec.length >= 16) {
+        if (this.queryEmbeddingCache.size >= 100) {
+          const oldest = this.queryEmbeddingCache.keys().next().value;
+          if (oldest) this.queryEmbeddingCache.delete(oldest);
+        }
+        this.queryEmbeddingCache.set(key, { vec, expiresAt: now + 300_000 });
+        return vec;
+      }
+    } catch {}
+    return [];
+  }
+
   /**
-   * 🔎 Busca en el Segundo Cerebro PROLISEG LTDA (ia_brain.conocimiento_corporativo + Archivos locales)
+   * Backfill gradual en segundo plano de embeddings faltantes en ia_brain.conocimiento_corporativo
+   */
+  public async backfillMissingBrainEmbeddings(limit: number = 5): Promise<number> {
+    try {
+      const pending = await this.runSql<any>(
+        `SELECT id, titulo, Left(contenido, 3000) AS contenido FROM ia_brain.conocimiento_corporativo WHERE activo = true AND (embedding_json IS NULL OR jsonb_array_length(embedding_json) = 0) ORDER BY updated_at DESC LIMIT ${Math.max(1, Math.min(limit, 15))}`,
+      );
+      if (!pending || pending.length === 0) return 0;
+      let updated = 0;
+      for (const row of pending) {
+        const vec = await this.gemini.generateEmbedding(`${row.titulo || ''}\n${row.contenido || ''}`);
+        if (vec && vec.length >= 16) {
+          const embJson = JSON.stringify(vec.slice(0, 128));
+          await this.runSql(
+            `UPDATE ia_brain.conocimiento_corporativo SET embedding_json = '${embJson}'::jsonb WHERE id = ${Number(row.id)}`,
+          );
+          updated++;
+        }
+      }
+      if (updated > 0) this.corporateDbDocsCache = null;
+      return updated;
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
+   * 🔎 Búsqueda híbrida (semántica vectorial + palabras clave) en el Segundo Cerebro PROLISEG LTDA
    */
   public async searchCorporateBrain(query: string): Promise<any[]> {
     const clean = (query || '').trim();
@@ -661,39 +824,45 @@ export class CatorceBrainService {
 
     const words = Array.from(expandedTokens).slice(0, 10);
 
-    const likeClauses = words
-      .map((w) => `(LOWER(titulo) LIKE '%${w.replace(/'/g, "''")}%' OR LOWER(contenido) LIKE '%${w.replace(/'/g, "''")}%')`)
-      .join(' OR ');
-
     let rows: any[] = [];
     try {
       const now = Date.now();
       if (!this.corporateDbDocsCache || this.corporateDbDocsCache.expiresAt <= now) {
         const allDocs = await this.runSql<any>(
-          `SELECT id, codigo_documento, titulo, categoria, ruta_archivo, resumen, tags, Left(contenido, 1800) AS fragmento, LOWER(CONCAT(COALESCE(titulo, ''), ' ', COALESCE(tags::text, ''), ' ', COALESCE(Left(contenido, 1800), ''))) AS search_text, updated_at FROM ia_brain.conocimiento_corporativo WHERE activo = true ORDER BY updated_at DESC LIMIT 250`,
+          `SELECT id, codigo_documento, titulo, categoria, ruta_archivo, resumen, tags, embedding_json, Left(contenido, 1800) AS fragmento, LOWER(CONCAT(COALESCE(titulo, ''), ' ', COALESCE(tags::text, ''), ' ', COALESCE(Left(contenido, 1800), ''))) AS search_text, updated_at FROM ia_brain.conocimiento_corporativo WHERE activo = true ORDER BY updated_at DESC LIMIT 250`,
         );
         const normalizedDocs = (allDocs || []).map((doc: any) => ({
           ...doc,
           search_norm: this.normalizeBrainText(doc.search_text || ''),
+          embeddingVec: this.parseEmbeddingVector(doc.embedding_json),
         }));
         this.corporateDbDocsCache = { docs: normalizedDocs, expiresAt: now + 120_000 };
       }
+
+      const hasVectorizedDocs = this.corporateDbDocsCache.docs.some((d) => d.embeddingVec?.length >= 16);
+      const queryVec = hasVectorizedDocs && clean.length >= 10 ? await this.getQueryEmbeddingFast(clean) : [];
+
       rows = this.corporateDbDocsCache.docs
         .map((doc) => {
           const hay = doc.search_norm || this.normalizeBrainText(doc.search_text || '');
-          let score = 0;
+          let kwScore = 0;
           for (const w of words) {
             if (hay.includes(w)) {
               const isUserTaught =
                 String(doc.ruta_archivo || '').startsWith('09_Memoria_Colectiva_Catorce') ||
                 doc.categoria === 'Reglas de Comportamiento' ||
                 doc.categoria === 'Procedimientos Operativos';
-              score += isUserTaught ? 2 : 1;
+              kwScore += isUserTaught ? 2 : 1;
             }
           }
-          return { doc, score };
+          const semScore =
+            queryVec.length >= 16 && doc.embeddingVec?.length >= 16
+              ? this.cosineSimilarity(queryVec, doc.embeddingVec)
+              : 0;
+          const totalScore = kwScore + (semScore >= 0.35 ? semScore * 4 : 0);
+          return { doc, kwScore, semScore, score: totalScore };
         })
-        .filter((x) => x.score > 0)
+        .filter((x) => x.kwScore > 0 || x.semScore >= 0.42)
         .sort((a, b) => b.score - a.score)
         .slice(0, 8)
         .map((x) => x.doc);
@@ -819,7 +988,7 @@ ${contenido}
     const safeUser = String(userName).replace(/'/g, "''");
     const tagsArr = Array.isArray(params.tags) ? params.tags.filter(Boolean).slice(0, 12) : [];
     const tagsJson = JSON.stringify(tagsArr).replace(/'/g, "''");
-    const embJson = JSON.stringify(embedding.slice(0, 128)); // Resumen compacto + vector
+    const embJson = JSON.stringify(embedding.slice(0, 768)); // Vector completo hasta 768 dims
 
     const insertSql = `
       INSERT INTO ia_brain.conocimiento_corporativo
@@ -955,15 +1124,19 @@ ${contenido}
       }
     }
 
-    const saved = await this.addCorporateKnowledge(
-      {
-        titulo,
-        categoria,
-        contenido,
-        tags: params.tags || [],
-      },
-      user,
-    );
+    let savedDoc: any = null;
+    if (tipoAprendizaje !== 'preferencia_usuario') {
+      const saved = await this.addCorporateKnowledge(
+        {
+          titulo,
+          categoria: tipoAprendizaje === 'procedimiento_operativo' ? 'Procedimientos Operativos' : categoria,
+          contenido,
+          tags: params.tags || [],
+        },
+        user,
+      );
+      savedDoc = saved.documento;
+    }
 
     const importancia = tipoAprendizaje === 'regla_comportamiento' || tipoAprendizaje === 'preferencia_usuario' ? 10 : 9;
     await this.saveUserMemory(user, `[${titulo}] ${contenido}`, slugClave, importancia, tipoAprendizaje);
@@ -974,9 +1147,9 @@ ${contenido}
       titulo,
       contenido,
       tipoAprendizaje,
-      categoria,
+      categoria: tipoAprendizaje === 'preferencia_usuario' ? 'Preferencias de Usuario' : categoria,
       replacedCount,
-      documento: saved.documento,
+      documento: savedDoc || { titulo, categoria: 'Preferencias de Usuario', alcance: 'personal' },
     };
   }
 
@@ -1074,12 +1247,15 @@ ${contenido}
       }
     }
 
+    const userRole = String(user?.rol || '').toLowerCase();
+    const canManageCorporate = !user?.rol || ['superusuario', 'gerencia', 'administrativo'].includes(userRole);
     const docRows =
       (await this.runSql<any>(
-        `SELECT id, titulo, contenido FROM ia_brain.conocimiento_corporativo WHERE activo = true AND (ruta_archivo LIKE '09_Memoria_Colectiva_Catorce/%' OR categoria IN ('Reglas de Comportamiento', 'Procedimientos Operativos', 'Datos de Puestos y Clientes', 'Preferencias de Usuario', '09_Memoria_Colectiva_Catorce')) ORDER BY updated_at DESC LIMIT 150`,
+        `SELECT id, titulo, contenido, creado_por_id FROM ia_brain.conocimiento_corporativo WHERE activo = true AND (ruta_archivo LIKE '09_Memoria_Colectiva_Catorce/%' OR categoria IN ('Reglas de Comportamiento', 'Procedimientos Operativos', 'Datos de Puestos y Clientes', 'Preferencias de Usuario', '09_Memoria_Colectiva_Catorce', 'Patrones Resueltos')) ORDER BY updated_at DESC LIMIT 150`,
       )) || [];
     const docIds: number[] = [];
     for (const d of docRows) {
+      if (!canManageCorporate && Number(d.creado_por_id) !== userId) continue;
       if (this.doesLearnedRecordMatchTopic(`${d.titulo || ''} ${d.contenido || ''}`, topicTokens, topicNorm)) {
         docIds.push(Number(d.id));
         if (!deactivatedTitles.some((t) => this.normalizeBrainText(t).includes(this.normalizeBrainText(d.titulo || '')))) {
@@ -1130,9 +1306,16 @@ ${contenido}
     user: any,
   ) {
     const admin = this.supabase.getSupabaseAdminClient();
-    const searchTarget = (params.edificio_o_puesto || '').trim().toLowerCase();
+    const rawEdificio = (params.edificio_o_puesto || '').trim();
+    const isImplicitPuesto =
+      !rawEdificio ||
+      /^(sede principal|ahi|ahi mismo|ese puesto|en ese puesto|ese edificio|en ese edificio|el mismo|mismo puesto|aqui|alla)$/i.test(
+        this.normalizeBrainText(rawEdificio),
+      );
+    const sessionCtx = this.getSessionEntityContext(user);
+    const searchTarget = (isImplicitPuesto && sessionCtx?.lastPuesto?.nombre ? sessionCtx.lastPuesto.nombre : rawEdificio).toLowerCase();
 
-    // 1. Buscar el puesto de trabajo o edificio con verificación rigurosa
+    // 1. Buscar el puesto de trabajo o edificio con verificación rigurosa + tolerancia ortográfica/fonética
     const { data: allPuestos } = await admin
       .from('puestos_trabajo')
       .select('id, nombre, ciudad, direccion, activo')
@@ -1145,18 +1328,26 @@ ${contenido}
     );
 
     if (!matchedPuesto && searchTarget) {
-      const tokens = searchTarget
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .split(/\s+/)
-        .filter((t) => t.length > 2 && !['edificio', 'puesto', 'conjunto', 'sede', 'unidad', 'torre'].includes(t));
-
-      if (tokens.length > 0) {
-        matchedPuesto = (allPuestos || []).find((p: any) => {
-          const pNorm = p.nombre.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-          return tokens.some((tk) => pNorm.includes(tk));
-        });
+      const cleanPuestoTarget = this.normalizeFuzzy(searchTarget)
+        .replace(/\b(edificio|puesto|conjunto|sede|unidad|torre)\b/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (cleanPuestoTarget.length >= 3) {
+        const ranked = (allPuestos || [])
+          .map((p: any) => ({ p, score: fuzzyScoreText(cleanPuestoTarget, p.nombre || '') }))
+          .filter((x) => x.score >= 7.5)
+          .sort((a, b) => b.score - a.score);
+        if (ranked.length > 0) {
+          matchedPuesto = ranked[0].p;
+        }
       }
+    }
+
+    if (matchedPuesto) {
+      this.updateSessionEntityContext(user, {
+        lastPuesto: { id: matchedPuesto.id, nombre: matchedPuesto.nombre },
+        lastAction: 'CREAR_MINUTA',
+      });
     }
 
     // 🛡️ VERIFICACIÓN ESTRICTA: NUNCA asignar a un puesto arbitrario sin confirmación
@@ -1310,6 +1501,7 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
         parametros: { filtro: filtroPuestoOMarca || 'todos' },
         resultado: { totalDispositivos: mapped.length },
         canal: 'voz_live_api',
+        background: true,
       });
     }
 
@@ -1381,12 +1573,15 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
   /**
    * 🧭 Resuelve nombres humanos (empleado, puesto, subpuesto, cliente) a sus IDs reales en Supabase
    */
-  public async resolveEntityIds(hints: {
-    empleado_nombre_o_cedula?: string;
-    puesto_nombre?: string;
-    subpuesto_nombre?: string;
-    cliente_nombre_o_nit?: string;
-  }) {
+  public async resolveEntityIds(
+    hints: {
+      empleado_nombre_o_cedula?: string;
+      puesto_nombre?: string;
+      subpuesto_nombre?: string;
+      cliente_nombre_o_nit?: string;
+    },
+    user?: any,
+  ) {
     const admin = this.supabase.getSupabaseAdminClient();
     const resolved: {
       empleado?: { id: number; nombre_completo: string; cedula: string };
@@ -1408,12 +1603,19 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
         .from('empleados')
         .select('id, nombre_completo, cedula')
         .eq('activo', true);
-      const match = (emps || []).find(
+      let match = (emps || []).find(
         (e: any) =>
           norm(e.nombre_completo).includes(target) ||
           target.includes(norm(e.nombre_completo)) ||
           String(e.cedula || '').includes(target),
       );
+      if (!match && target.length >= 3) {
+        const ranked = (emps || [])
+          .map((e: any) => ({ e, score: fuzzyScoreText(target, e.nombre_completo || '') }))
+          .filter((x) => x.score >= 8)
+          .sort((a, b) => b.score - a.score);
+        if (ranked[0]) match = ranked[0].e;
+      }
       if (match) resolved.empleado = match;
     }
 
@@ -1425,11 +1627,18 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
         .from('puestos_trabajo')
         .select('id, nombre, contrato_id')
         .eq('activo', true);
-      const match = (puestos || []).find(
+      let match = (puestos || []).find(
         (p: any) =>
           norm(p.nombre).includes(target) ||
           (target.length > 2 && target.split(/\s+/).some((tk) => tk.length > 2 && norm(p.nombre).includes(tk))),
       );
+      if (!match && target.length >= 3) {
+        const ranked = (puestos || [])
+          .map((p: any) => ({ p, score: fuzzyScoreText(target, p.nombre || '') }))
+          .filter((x) => x.score >= 7.5)
+          .sort((a, b) => b.score - a.score);
+        if (ranked[0]) match = ranked[0].p;
+      }
       if (match) resolved.puesto = match;
     }
 
@@ -1449,10 +1658,49 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
         .from('clientes')
         .select('id, nombre_empresa, nit')
         .eq('activo', true);
-      const match = (clientes || []).find(
+      let match = (clientes || []).find(
         (c: any) => norm(c.nombre_empresa).includes(target) || String(c.nit || '').includes(target),
       );
+      if (!match && target.length >= 3) {
+        const ranked = (clientes || [])
+          .map((c: any) => ({ c, score: fuzzyScoreText(target, c.nombre_empresa || '') }))
+          .filter((x) => x.score >= 7.5)
+          .sort((a, b) => b.score - a.score);
+        if (ranked[0]) match = ranked[0].c;
+      }
       if (match) resolved.cliente = match;
+    }
+
+    if (user) {
+      const sessionCtx = this.getSessionEntityContext(user);
+      if (!resolved.empleado && !hints.empleado_nombre_o_cedula && sessionCtx?.lastEmpleado) {
+        resolved.empleado = {
+          id: sessionCtx.lastEmpleado.id,
+          nombre_completo: sessionCtx.lastEmpleado.nombre_completo,
+          cedula: '',
+        };
+      }
+      if (!resolved.puesto && !hints.puesto_nombre && sessionCtx?.lastPuesto) {
+        resolved.puesto = {
+          id: sessionCtx.lastPuesto.id,
+          nombre: sessionCtx.lastPuesto.nombre,
+          contrato_id: 0,
+        };
+      }
+      if (!resolved.cliente && !hints.cliente_nombre_o_nit && sessionCtx?.lastCliente) {
+        resolved.cliente = {
+          id: sessionCtx.lastCliente.id,
+          nombre_empresa: sessionCtx.lastCliente.nombre_empresa,
+          nit: '',
+        };
+      }
+      if (resolved.empleado || resolved.puesto || resolved.cliente) {
+        this.updateSessionEntityContext(user, {
+          ...(resolved.empleado ? { lastEmpleado: { id: resolved.empleado.id, nombre_completo: resolved.empleado.nombre_completo } } : {}),
+          ...(resolved.puesto ? { lastPuesto: { id: resolved.puesto.id, nombre: resolved.puesto.nombre } } : {}),
+          ...(resolved.cliente ? { lastCliente: { id: resolved.cliente.id, nombre_empresa: resolved.cliente.nombre_empresa } } : {}),
+        });
+      }
     }
 
     return resolved;
@@ -1522,13 +1770,27 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
     const admin = this.supabase.getSupabaseAdminClient();
     const cleanTable = (operation.table || '').replace(/^public\./i, '').trim().toLowerCase();
 
-    // ⛔ REGLA DE ORO 2: NINGUNA CREACIÓN DE USUARIOS O CREDENCIALES POR PARTE DE CATORCE
+    // ⛔ REGLA DE ORO 2: NINGUNA CREACIÓN/ALTERACIÓN DE USUARIOS, CREDENCIALES, ROLES, PERMISOS NI AUDITORÍA INMUTABLE
+    const restrictedTables = new Set([
+      'usuarios',
+      'users',
+      'usuarios_externos',
+      'credenciales',
+      'dispositivos_credenciales',
+      'dispositivos_credenciales_historial',
+      'auth_users',
+      'roles',
+      'roles_modulos',
+      'roles_modulos_usuarios_externos',
+      'usuarios_modulos',
+      'permisos',
+      'sesiones_usuario',
+      'audit_legal_log',
+      'auditoria',
+    ]);
     if (
-      cleanTable === 'usuarios' ||
-      cleanTable === 'users' ||
-      cleanTable === 'usuarios_externos' ||
-      cleanTable === 'credenciales' ||
-      cleanTable === 'auth_users' ||
+      restrictedTables.has(cleanTable) ||
+      cleanTable.startsWith('ia_brain.auditoria') ||
       (operation.operationType === 'INSERT' && (cleanTable.includes('usuario') || cleanTable.includes('user'))) ||
       /\b(crear|registrar|insertar)\b.*\b(usuario|cuenta|login|password|clave)\b/i.test(operation.comandoOriginal)
     ) {
@@ -1557,7 +1819,7 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
     const payload = { ...(operation.payload || {}) };
 
     if (operation.entityHints) {
-      const resolved = await this.resolveEntityIds(operation.entityHints);
+      const resolved = await this.resolveEntityIds(operation.entityHints, user);
       if (resolved.empleado && !payload.empleado_id) {
         payload.empleado_id = resolved.empleado.id;
       }
@@ -2262,17 +2524,34 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
   // =========================================================================
   // 🧠 MEMORIA DE TRABAJO (WORKING MEMORY / SCRATCHPAD) MULTI-TURNO
   // =========================================================================
-  // MEMORIA DE TRABAJO EN RAM AISLADA POR USUARIO (CERO LATENCIA Y TOLERANTE A FALLOS)
+  // CACHÉ L1 EN RAM (0ms) CON PERSISTENCIA ASÍNCRONA EN ia_brain.memoria_trabajo
   // =========================================================================
   public async getActiveWorkingMemory(user: any): Promise<any | null> {
     const userId = Number(user?.id) || 1;
-    const record = this.inMemoryWorkingMemory.get(userId);
+    let record = this.inMemoryWorkingMemory.get(userId);
+
+    if (!record && !this.workingMemoryHydratedUsers.has(userId)) {
+      this.workingMemoryHydratedUsers.add(userId);
+      try {
+        const dbRows = await this.runSql<any>(
+          `SELECT id, usuario_id, sesion_id, tarea_activa, operacion, datos_recolectados, campos_faltantes, estado, ultimo_prompt, token_confirmacion, activo, created_at, updated_at FROM ia_brain.memoria_trabajo WHERE usuario_id = ${userId} AND activo = true ORDER BY updated_at DESC LIMIT 1`,
+        );
+        if (dbRows && dbRows.length > 0) {
+          record = dbRows[0];
+          this.inMemoryWorkingMemory.set(userId, record);
+        }
+      } catch {}
+    }
+
     if (!record || !record.activo) return null;
 
     // Expirar tareas abandonadas de más de 30 minutos
     if (Date.now() - new Date(record.updated_at).getTime() > 30 * 60 * 1000) {
       record.activo = false;
       record.estado = 'EXPIRADA';
+      this.runSql(
+        `UPDATE ia_brain.memoria_trabajo SET activo = false, estado = 'EXPIRADA', updated_at = NOW() WHERE usuario_id = ${userId} AND activo = true`,
+      ).catch(() => {});
       return null;
     }
 
@@ -2319,11 +2598,28 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
     };
 
     this.inMemoryWorkingMemory.set(userId, record);
+    this.workingMemoryHydratedUsers.add(userId);
+
+    const safeSession = String(record.sesion_id).replace(/'/g, "''");
+    const safeTask = String(record.tarea_activa).replace(/'/g, "''");
+    const safeOp = String(record.operacion).replace(/'/g, "''");
+    const safeEstado = String(record.estado).replace(/'/g, "''");
+    const safePrompt = String(record.ultimo_prompt).slice(0, 1000).replace(/'/g, "''");
+    const dataJson = JSON.stringify(safeData).replace(/'/g, "''");
+    const missingJson = JSON.stringify(record.campos_faltantes).replace(/'/g, "''");
+
+    this.runSql(
+      `UPDATE ia_brain.memoria_trabajo SET activo = false, updated_at = NOW() WHERE usuario_id = ${userId} AND activo = true;
+       INSERT INTO ia_brain.memoria_trabajo (usuario_id, sesion_id, tarea_activa, operacion, datos_recolectados, campos_faltantes, estado, ultimo_prompt, token_confirmacion, activo)
+       VALUES (${userId}, '${safeSession}', '${safeTask}', '${safeOp}', '${dataJson}'::jsonb, '${missingJson}'::jsonb, '${safeEstado}', '${safePrompt}', '${tokenConfirmacion}', true)`,
+    ).catch(() => {});
+
     return { tokenConfirmacion };
   }
 
   public async clearWorkingMemory(user: any, motivo: string = 'Cancelado por usuario'): Promise<void> {
     const userId = Number(user?.id) || 1;
+    this.workingMemoryHydratedUsers.add(userId);
     const record = this.inMemoryWorkingMemory.get(userId);
     if (record) {
       record.activo = false;
@@ -2331,6 +2627,10 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
       record.ultimo_prompt = motivo;
       record.updated_at = new Date().toISOString();
     }
+    const safeMotivo = String(motivo || 'Cancelado').slice(0, 500).replace(/'/g, "''");
+    this.runSql(
+      `UPDATE ia_brain.memoria_trabajo SET activo = false, estado = 'CANCELADO', ultimo_prompt = '${safeMotivo}', updated_at = NOW() WHERE usuario_id = ${userId} AND activo = true`,
+    ).catch(() => {});
   }
 
   // =========================================================================
@@ -2551,46 +2851,243 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
   }
 
   public normalizeFuzzy(str: string): string {
-    return (str || '')
-      .toLowerCase()
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .replace(/[^a-z0-9\s]/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
+    return stripAccentsLower(str);
   }
 
   public scoreFuzzyMatch(cleanQuery: string, targetName: string): number {
-    const qNorm = this.normalizeFuzzy(cleanQuery);
-    const tNorm = this.normalizeFuzzy(targetName);
-    if (!qNorm || !tNorm) return 0;
-    if (tNorm === qNorm) return 100;
-    if (tNorm.includes(qNorm)) return 80;
+    return fuzzyScoreText(cleanQuery, targetName);
+  }
 
-    const qTokens = qNorm.split(' ').filter(t => t.length >= 3);
-    const tTokens = tNorm.split(' ').filter(t => t.length >= 3);
-    if (qTokens.length === 0 || tTokens.length === 0) return 0;
-
-    let totalScore = 0;
-    for (const q of qTokens) {
-      let bestTokenScore = 0;
-      for (const t of tTokens) {
-        if (t === q) {
-          bestTokenScore = Math.max(bestTokenScore, 10);
-        } else if (t.includes(q) || q.includes(t)) {
-          bestTokenScore = Math.max(bestTokenScore, 8);
-        } else {
-          const dist = this.calculateLevenshtein(q, t);
-          const maxLen = Math.max(q.length, t.length);
-          const sim = (maxLen - dist) / maxLen;
-          if (sim >= 0.45) {
-            bestTokenScore = Math.max(bestTokenScore, sim * 8);
-          }
-        }
-      }
-      totalScore += bestTokenScore;
+  // =========================================================================
+  // 🧠 APRENDIZAJE 2.0: REGLAS SIEMPRE ACTIVAS, CONTEXTO DE SESIÓN Y PATRONES
+  // =========================================================================
+  public getSessionEntityContext(user: any): SessionEntityContext | null {
+    const uid = Number(user?.id) || 1;
+    const ctx = this.sessionEntityContextMap.get(uid);
+    if (!ctx) return null;
+    if (Date.now() - ctx.updatedAt > 30 * 60 * 1000) {
+      this.sessionEntityContextMap.delete(uid);
+      return null;
     }
-    return totalScore;
+    return ctx;
+  }
+
+  public updateSessionEntityContext(user: any, patch: Partial<SessionEntityContext>): void {
+    const uid = Number(user?.id) || 1;
+    const prev = this.getSessionEntityContext(user) || { updatedAt: Date.now() };
+    this.sessionEntityContextMap.set(uid, {
+      ...prev,
+      ...patch,
+      updatedAt: Date.now(),
+    });
+  }
+
+  /**
+   * Detecta entidades (puesto, dispositivo IoT, cliente) aun con errores ortográficos/fonéticos
+   * y resuelve referencias implícitas ("esa puerta", "ciérrala", "ahí", "ese puesto") desde la memoria de sesión.
+   */
+  public resolveQueryEntitiesAndContext(
+    userQuery: string,
+    user: any,
+    telemetry: any,
+  ): {
+    contextHintText: string;
+    resolvedPuesto?: { id: number; nombre: string };
+    resolvedDevice?: { id: any; nombre: string; ip?: string; puesto?: string };
+    resolvedCliente?: { id: number; nombre_empresa: string };
+  } {
+    const qClean = stripAccentsLower(userQuery);
+    const stopRegex = /\b(catorce|14|oye|hola|por|favor|abre|abrir|cierra|cerrar|reiniciar|reinicia|puerta|puertas|acceso|puesto|puestos|edificio|conjunto|sede|cliente|clientes|contrato|minuta|novedad|pon|ponle|registra|dime|cual|como|esta|ese|esa|eso|ahi|alli|el|la|los|las|de|del|en|a|un|una|su|sus|lo|la|me|te)\b/gi;
+    const entityFragment = qClean.replace(stopRegex, ' ').replace(/\s+/g, ' ').trim();
+
+    const puestos: any[] = telemetry?.detalles?.puestos || [];
+    const devices: any[] = telemetry?.detalles?.controlesAcceso || [];
+    const clientes: any[] = telemetry?.detalles?.clientes || [];
+    const puestoNameById = new Map<number, string>(puestos.map((p: any) => [Number(p.id), String(p.nombre || '')]));
+
+    let resolvedPuesto: { id: number; nombre: string } | undefined;
+    let resolvedDevice: { id: any; nombre: string; ip?: string; puesto?: string } | undefined;
+    let resolvedCliente: { id: number; nombre_empresa: string } | undefined;
+
+    if (entityFragment.length >= 3) {
+      const bestPuesto = puestos
+        .map((p: any) => ({ p, score: fuzzyScoreText(entityFragment, `${p.nombre || ''} ${p.ciudad || ''}`) }))
+        .filter((x) => x.score >= 8.2)
+        .sort((a, b) => b.score - a.score)[0];
+      if (bestPuesto) {
+        resolvedPuesto = { id: Number(bestPuesto.p.id), nombre: bestPuesto.p.nombre };
+      }
+
+      const bestDev = devices
+        .map((d: any) => {
+          const pName = puestoNameById.get(Number(d.puesto_id)) || '';
+          return { d, pName, score: fuzzyScoreText(entityFragment, `${d.nombre || ''} ${pName} ${d.ip || ''}`) };
+        })
+        .filter((x) => x.score >= 8.2)
+        .sort((a, b) => b.score - a.score)[0];
+      if (bestDev) {
+        resolvedDevice = { id: bestDev.d.id, nombre: bestDev.d.nombre, ip: bestDev.d.ip, puesto: bestDev.pName };
+      }
+
+      const bestCli = clientes
+        .map((c: any) => ({ c, score: fuzzyScoreText(entityFragment, `${c.nombre_empresa || ''} ${c.nit || ''}`) }))
+        .filter((x) => x.score >= 8.2)
+        .sort((a, b) => b.score - a.score)[0];
+      if (bestCli) {
+        resolvedCliente = { id: Number(bestCli.c.id), nombre_empresa: bestCli.c.nombre_empresa };
+      }
+    }
+
+    if (resolvedPuesto || resolvedDevice || resolvedCliente) {
+      this.updateSessionEntityContext(user, {
+        ...(resolvedPuesto ? { lastPuesto: resolvedPuesto } : {}),
+        ...(resolvedDevice ? { lastDevice: resolvedDevice } : {}),
+        ...(resolvedCliente ? { lastCliente: resolvedCliente } : {}),
+      });
+    }
+
+    const sessionCtx = this.getSessionEntityContext(user);
+    const activePuesto = resolvedPuesto || sessionCtx?.lastPuesto;
+    const activeDevice = resolvedDevice || sessionCtx?.lastDevice;
+    const activeCliente = resolvedCliente || sessionCtx?.lastCliente;
+    const activeEmp = sessionCtx?.lastEmpleado;
+
+    const hintParts: string[] = [];
+    if (resolvedPuesto) hintParts.push(`Puesto detectado="${resolvedPuesto.nombre}" (id=${resolvedPuesto.id})`);
+    else if (activePuesto) hintParts.push(`Puesto en contexto previo="${activePuesto.nombre}" (id=${activePuesto.id})`);
+
+    if (resolvedDevice) hintParts.push(`Dispositivo IoT detectado="${resolvedDevice.nombre}" (id=${resolvedDevice.id}, ip=${resolvedDevice.ip || 'N/A'})`);
+    else if (activeDevice) hintParts.push(`Dispositivo IoT en contexto previo="${activeDevice.nombre}" (id=${activeDevice.id})`);
+
+    if (resolvedCliente) hintParts.push(`Cliente detectado="${resolvedCliente.nombre_empresa}" (id=${resolvedCliente.id})`);
+    else if (activeCliente) hintParts.push(`Cliente en contexto previo="${activeCliente.nombre_empresa}" (id=${activeCliente.id})`);
+
+    if (activeEmp) hintParts.push(`Empleado en contexto previo="${activeEmp.nombre_completo}" (id=${activeEmp.id})`);
+
+    return {
+      contextHintText: hintParts.length > 0 ? hintParts.join(' | ') : '',
+      resolvedPuesto: activePuesto,
+      resolvedDevice: activeDevice,
+      resolvedCliente: activeCliente,
+    };
+  }
+
+  /**
+   * Carga en RAM (TTL 60s) reglas de comportamiento, playbooks operativos y preferencias activas para inyectarlas SIEMPRE en el prompt.
+   */
+  public async getActiveLearnedDirectives(user: any): Promise<{
+    globalRules: string[];
+    playbooks: string[];
+    userPreferences: string[];
+    resolvedPatterns: string[];
+  }> {
+    const uid = Number(user?.id) || 0;
+    const now = Date.now();
+    const cached = this.activeDirectivesCache.get(uid);
+    if (cached && cached.expiresAt > now) {
+      return cached.data;
+    }
+
+    const [docRows, memRows] = await Promise.all([
+      this.runSql<any>(
+        `SELECT titulo, categoria, Left(contenido, 320) AS contenido FROM ia_brain.conocimiento_corporativo WHERE activo = true AND categoria IN ('Reglas de Comportamiento', 'Procedimientos Operativos', 'Patrones Resueltos') ORDER BY updated_at DESC LIMIT 20`,
+      ).catch(() => []),
+      uid
+        ? this.runSql<any>(
+            `SELECT tipo_memoria, clave, hecho_recordado FROM ia_brain.memoria_usuarios WHERE usuario_id = ${uid} AND activo = true AND clave <> 'trato_preferido' ORDER BY importancia DESC, created_at DESC LIMIT 12`,
+          ).catch(() => [])
+        : Promise.resolve([]),
+    ]);
+
+    const globalRules: string[] = [];
+    const playbooks: string[] = [];
+    const resolvedPatterns: string[] = [];
+    for (const d of docRows || []) {
+      const item = `${d.titulo}: ${String(d.contenido || '').replace(/\s+/g, ' ').trim()}`;
+      if (d.categoria === 'Reglas de Comportamiento') globalRules.push(item);
+      else if (d.categoria === 'Procedimientos Operativos') playbooks.push(item);
+      else if (d.categoria === 'Patrones Resueltos') resolvedPatterns.push(item);
+    }
+
+    const userPreferences = (memRows || [])
+      .filter((m: any) => m.tipo_memoria === 'preferencia_usuario' || m.tipo_memoria === 'regla_comportamiento')
+      .map((m: any) => String(m.hecho_recordado || '').trim())
+      .filter(Boolean)
+      .slice(0, 6);
+
+    const result = {
+      globalRules: globalRules.slice(0, 8),
+      playbooks: playbooks.slice(0, 8),
+      userPreferences,
+      resolvedPatterns: resolvedPatterns.slice(0, 5),
+    };
+    this.activeDirectivesCache.set(uid, { data: result, expiresAt: now + 60_000 });
+    return result;
+  }
+
+  /**
+   * Auto-aprende en segundo plano consultas SQL y resoluciones exitosas como ejemplos few-shot en ia_brain.
+   */
+  public recordSuccessfulResolutionPattern(userQuery: string, resolutionType: string, detail: string, user?: any): void {
+    const cleanQ = stripAccentsLower(userQuery).slice(0, 120);
+    const cleanDetail = (detail || '').trim().slice(0, 450);
+    if (!cleanQ || cleanQ.length < 8 || !cleanDetail) return;
+
+    const dedupKey = `${resolutionType}:${cleanQ}`;
+    if (this.learnedPatternsCache.has(dedupKey)) return;
+    if (this.learnedPatternsCache.size >= 150) {
+      const first = this.learnedPatternsCache.values().next().value;
+      if (first) this.learnedPatternsCache.delete(first);
+    }
+    this.learnedPatternsCache.add(dedupKey);
+
+    const code = `PAT_${crypto.createHash('md5').update(dedupKey).digest('hex').slice(0, 16)}`;
+    const safeTitle = `Patron ${resolutionType}: ${cleanQ.slice(0, 70)}`.replace(/'/g, "''");
+    const safeContent = `Ante consulta "${cleanQ}" -> usar ${resolutionType}: ${cleanDetail}`.replace(/'/g, "''");
+    const userId = Number(user?.id) || 'NULL';
+
+    this.runSql(
+      `INSERT INTO ia_brain.conocimiento_corporativo (codigo_documento, titulo, categoria, ruta_archivo, contenido, resumen, creado_por_id, creado_por_nombre, activo, updated_at)
+       VALUES ('${code}', '${safeTitle}', 'Patrones Resueltos', '09_Memoria_Colectiva_Catorce/patrones_auto.md', '${safeContent}', '${safeContent.slice(0, 220)}', ${userId}, 'Auto-Aprendizaje CATORCE 2.0', true, NOW())
+       ON CONFLICT (codigo_documento) DO UPDATE SET contenido = EXCLUDED.contenido, updated_at = NOW()`,
+    ).catch(() => {});
+  }
+
+  /**
+   * Registra feedback (útil / corrección) y convierte correcciones en conocimiento permanente.
+   */
+  public async saveUserFeedback(
+    params: { query: string; response: string; helpful: boolean; correction?: string },
+    user: any,
+  ) {
+    const audit = await this.recordAudit({
+      user,
+      subagente: 'CATORCE-APRENDIZAJE-2.0',
+      accion: params.helpful ? 'FEEDBACK_POSITIVO' : 'FEEDBACK_CORRECCION',
+      modulo: 'Aprendizaje 2.0',
+      tablaDestino: 'ia_brain.memoria_usuarios',
+      comandoOriginal: params.query || '',
+      parametros: { helpful: params.helpful, hasCorrection: Boolean(params.correction) },
+      resultado: { correction: params.correction || null },
+      canal: 'catorce_ui',
+      background: true,
+    });
+
+    if (!params.helpful && params.correction && params.correction.trim().length >= 4) {
+      const learned = await this.teachCatorce(
+        {
+          titulo: `Corrección: ${(params.query || '').slice(0, 60)}`,
+          contenido: `Para la consulta "${params.query}", la respuesta/acción correcta es: ${params.correction.trim()}`,
+          tipoAprendizaje: 'procedimiento_operativo',
+          categoria: 'Procedimientos Operativos',
+          reemplazaTema: params.query,
+        },
+        user,
+      );
+      return { ok: true, auditCode: audit.codigo_auditoria, learned };
+    }
+
+    return { ok: true, auditCode: audit.codigo_auditoria };
   }
 
   /**
@@ -2735,13 +3232,28 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
    */
   public async toolConsultarCamarasDesconectadas(user: any) {
     const admin = this.supabase.getSupabaseAdminClient();
-    const { data: offline } = await admin
+    const { data, error } = await admin
       .from('dispositivos_iot')
-      .select('id, nombre_identificador, ip_direccion, marca, tipo_dispositivo, estado, puesto:puestos_trabajo(id, nombre, ciudad)')
-      .or('estado.ilike.%offline%,estado.ilike.%inactivo%,estado.ilike.%desconectado%,estado.ilike.%falla%')
-      .limit(30);
+      .select('id, nombre_identificador, ip_direccion, estado, configuracion_tecnica, puesto:puestos_trabajo(id, nombre, ciudad)')
+      .limit(100);
 
-    return offline || [];
+    if (error) {
+      this.logger.warn(`⚠️ Error en toolConsultarCamarasDesconectadas: ${error.message}`);
+      return [];
+    }
+
+    return (data || [])
+      .filter((d: any) => String(d.estado || '').toLowerCase() !== 'operativo' || d.configuracion_tecnica?.esta_online === false)
+      .slice(0, 30)
+      .map((d: any) => ({
+        id: d.id,
+        nombre_identificador: d.nombre_identificador,
+        ip_direccion: d.ip_direccion,
+        estado: d.estado,
+        marca: d.configuracion_tecnica?.marca || 'Hikvision/Dahua',
+        tipo_dispositivo: d.configuracion_tecnica?.tipo || 'control_acceso',
+        puesto: d.puesto,
+      }));
   }
 
   /**
@@ -3309,14 +3821,14 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
     // FASE 2: VERIFICAR VIDEOVIGILANCIA Y RED IOT (SONDEO TCP / RTSP)
     let { data: cameras } = await admin
       .from('dispositivos_iot')
-      .select('id, nombre_identificador, ip_direccion, marca, tipo_dispositivo, estado, configuracion_tecnica')
+      .select('id, nombre_identificador, ip_direccion, estado, configuracion_tecnica')
       .eq('puesto_id', puestoId)
       .limit(10);
 
     if (!cameras || cameras.length === 0) {
       const { data: fallbackDevs } = await admin
         .from('dispositivos_iot')
-        .select('id, nombre_identificador, ip_direccion, marca, tipo_dispositivo, estado, configuracion_tecnica')
+        .select('id, nombre_identificador, ip_direccion, estado, configuracion_tecnica')
         .limit(4);
       cameras = fallbackDevs || [];
     }
@@ -3326,13 +3838,13 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
       const ip = cam.ip_direccion || '192.168.1.50';
       const rtspRes = await this.testTcpSocket(ip, 554, 800);
       const httpRes = rtspRes.status === 'EN_LINEA' ? rtspRes : await this.testTcpSocket(ip, 80, 800);
-      const isUp = httpRes.status === 'EN_LINEA' || cam.estado?.toLowerCase() === 'online';
+      const isUp = httpRes.status === 'EN_LINEA' || String(cam.estado || '').toLowerCase() === 'operativo';
       probeResults.push({
         id: cam.id,
         nombre: cam.nombre_identificador,
         ip,
-        marca: cam.marca || 'Dahua / Hikvision',
-        tipo: cam.tipo_dispositivo || 'Cámara IP Domo',
+        marca: cam.configuracion_tecnica?.marca || 'Dahua / Hikvision',
+        tipo: cam.configuracion_tecnica?.tipo || 'Cámara IP / Control Acceso',
         estadoFisico: isUp ? 'EN_LINEA' : 'DESCONECTADA',
         puertoRtsp: rtspRes.status === 'EN_LINEA' ? 'ACTIVO (554)' : 'NO_RESPONDE',
         latenciaMs: httpRes.latencyMs,
@@ -3934,6 +4446,19 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
         this.invalidateTelemetryCache();
       }
 
+      if (hwResult.ok && user) {
+        this.updateSessionEntityContext(user, {
+          lastDevice: {
+            id: dev.id,
+            nombre: dev.nombre_identificador || 'Control de Acceso',
+            ip: dev.ip_direccion || '',
+            puesto: dev.puesto?.nombre || 'Sede Principal',
+          },
+          ...(dev.puesto?.id ? { lastPuesto: { id: Number(dev.puesto.id), nombre: dev.puesto.nombre } } : {}),
+          lastAction: `CONTROL_PUERTA_${params.command.toUpperCase()}`,
+        });
+      }
+
       const audit = await this.recordAudit({
         user,
         authorizerUser: user,
@@ -3984,7 +4509,7 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
       if (foundByIp) return executeOnSingleDevice(foundByIp, params.doorId);
     }
 
-    const doorStopWords = /\b(catorce|14|oye|hola|por|favor|abre|abrir|abreme|abra|abrirle|cierra|cerrar|cierrame|cierre|reinicia|reiniciar|reiniciame|reinicio|reboot|apaga|apagar|prende|prender|encender|desbloquea|desbloquear|destraba|destrabar|libera|liberar|da|paso|dar|bloquea|bloquear|asegura|asegurar|traba|trabar|deja|dejar|mantener|siempre|abierta|cerrada|modo|libre|permanente|emergencia|puerta|puertas|acceso|accesos|control|controles|biometrico|biometricos|dispositivo|dispositivos|equipo|equipos|terminal|terminales|porton|torniquete|talanquera|citofono|del|de|la|el|los|las|en|al|a|un|una|remoto|remotamente|puesto|edificio|sede|numero|canal|todas|todos)\b/gi;
+    const doorStopWords = /\b(catorce|14|oye|hola|por|favor|abre|abrir|abreme|abra|abrirle|cierra|cerrar|cierrame|cierre|reinicia|reiniciar|reiniciame|reinicio|reboot|apaga|apagar|prende|prender|encender|desbloquea|desbloquear|destraba|destrabar|libera|liberar|da|paso|dar|bloquea|bloquear|asegura|asegurar|traba|trabar|deja|dejar|mantener|siempre|abierta|cerrada|modo|libre|permanente|emergencia|puerta|puertas|acceso|accesos|control|controles|biometrico|biometricos|dispositivo|dispositivos|equipo|equipos|terminal|terminales|porton|torniquete|talanquera|citofono|del|de|la|el|los|las|en|al|a|un|una|remoto|remotamente|puesto|edificio|sede|numero|canal|todas|todos|esa|ese|eso|misma|mismo|ahi|alli|cierrala|abrela)\b/gi;
     const cleanTarget = rawTarget.replace(doorStopWords, ' ').replace(/\s+/g, ' ').trim();
 
     if (params.applyAll) {
@@ -4014,6 +4539,11 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
     }
 
     if (!cleanTarget) {
+      const sessionCtx = user ? this.getSessionEntityContext(user) : null;
+      if (sessionCtx?.lastDevice?.id) {
+        const ctxDev = allDevices.find((d: any) => String(d.id) === String(sessionCtx.lastDevice!.id));
+        if (ctxDev) return executeOnSingleDevice(ctxDev, params.doorId);
+      }
       if (allDevices.length === 1) {
         return executeOnSingleDevice(allDevices[0], params.doorId);
       }

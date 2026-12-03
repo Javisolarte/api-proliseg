@@ -50,6 +50,7 @@ export class CatorceSentinelService implements OnModuleInit {
   private recentAlertsCache: ProactiveAlert[] = [];
   private lastAuditTime: Date = new Date();
   private latestDailyReport: DailyVerificationReport | null = null;
+  private dailyVerificationInFlight: Promise<DailyVerificationReport> | null = null;
   private deliveredReportDateByUser = new Map<string, string>();
 
   constructor(
@@ -86,7 +87,7 @@ export class CatorceSentinelService implements OnModuleInit {
       const [devicesRes, puestosRes, empleadosRes, minutasCritRes, eventosLlamadasRes, webrtcReachable] = await Promise.all([
         admin
           .from('dispositivos_iot')
-          .select('id, nombre_identificador, ip_direccion, estado, marca, apertura_desde_app, configuracion_tecnica, puesto:puestos_trabajo(nombre)'),
+          .select('id, nombre_identificador, ip_direccion, estado, apertura_desde_app, configuracion_tecnica, puesto:puestos_trabajo(nombre)'),
         admin.from('puestos_trabajo').select('id', { count: 'exact', head: true }).eq('activo', true),
         admin.from('empleados').select('id', { count: 'exact', head: true }).eq('activo', true),
         admin
@@ -95,19 +96,26 @@ export class CatorceSentinelService implements OnModuleInit {
           .gte('created_at', hace24h)
           .or('nivel_riesgo.eq.alto,nivel_riesgo.eq.critico'),
         admin
-          .from('control_acceso_eventos')
+          .from('dispositivos_eventos_historico')
           .select('id', { count: 'exact', head: true })
-          .gte('created_at', hace24h)
+          .gte('timestamp', hace24h)
           .then((r) => r, () => ({ count: 0 } as any)),
         this.probeTcpHost('servidor.proliseg.com', 443, 1800),
       ]);
 
+      if (devicesRes.error) {
+        this.logger.warn(`⚠️ Error consultando dispositivos_iot en verificación diaria: ${devicesRes.error.message}`);
+      }
+
       const devices = devicesRes.data || [];
       const totalDevices = devices.length;
-      const offlineList = devices.filter((d: any) => {
-        const st = String(d.estado || '').toLowerCase();
-        return st.includes('offline') || st.includes('inactivo') || st.includes('desconectado') || st.includes('falla');
-      });
+      const accessControls = devices.filter(
+        (d: any) => !String(d.configuracion_tecnica?.tipo || '').toLowerCase().includes('camara'),
+      );
+      const cameras = devices.filter(
+        (d: any) => String(d.configuracion_tecnica?.tipo || '').toLowerCase().includes('camara'),
+      );
+      const offlineList = devices.filter((d: any) => this.isDeviceOfflineOrDisabled(d));
       const onlineCount = Math.max(0, totalDevices - offlineList.length);
       const offlineNames = offlineList
         .slice(0, 4)
@@ -122,20 +130,22 @@ export class CatorceSentinelService implements OnModuleInit {
       const llamadasEventos24h = eventosLlamadasRes?.count || 0;
 
       const overallStatus: DailyVerificationReport['overallStatus'] =
-        offlineList.length === 0 && webrtcReachable
+        totalDevices === 0
+          ? 'CON_OBSERVACIONES'
+          : offlineList.length === 0 && webrtcReachable
           ? 'OPTIMO'
           : offlineList.length <= 2
           ? 'CON_OBSERVACIONES'
           : 'ALERTA';
 
       const llamadasStatusText = webrtcReachable
-        ? `Operativo (${intercomDevices.length} terminales de citofonía y audio bidireccional listos)`
+        ? `Operativo (${intercomDevices.length} terminales IoT / citofonía y audio bidireccional listos)`
         : `En revisión (verificar enlace con pasarela WebRTC)`;
 
       const offlineNote =
         offlineList.length === 0
-          ? `todos los ${totalDevices} controles de acceso están en línea`
-          : `${onlineCount} de ${totalDevices} controles de acceso están en línea (${offlineList.length} por revisar: ${offlineNames.join(', ')})`;
+          ? `los ${totalDevices} dispositivos IoT registrados (${accessControls.length} controles de acceso y ${cameras.length} cámaras) están operativos`
+          : `${onlineCount} de ${totalDevices} dispositivos IoT (${accessControls.length} controles de acceso y ${cameras.length} cámaras) están operativos (${offlineList.length} desactivados/offline: ${offlineNames.join(', ')})`;
 
       const spokenSummary =
         `Reporte diario de verificación listo: el sistema de llamadas y citofonía se encuentra ${webrtcReachable ? 'operativo al cien por ciento' : 'en revisión'}, ` +
@@ -145,9 +155,9 @@ export class CatorceSentinelService implements OnModuleInit {
       const detailedSummary =
         `Reporte Diario de Verificación Operativa (${todayStr}):\n` +
         `- Llamadas y Citofonía (SIP / WebRTC): ${llamadasStatusText}.\n` +
-        `- Controles de Acceso IoT: ${onlineCount}/${totalDevices} en línea` +
-        (offlineList.length > 0 ? ` (Pendientes de revisión: ${offlineNames.join(', ')}).` : ' (100% operativos).') +
-        `\n- Plataforma Prolicontrol: Base de datos conectada, ${puestosActivos} puestos activos, ${empleadosActivos} empleados activos y ${novedadesCriticas} novedades críticas en las últimas 24h.`;
+        `- Dispositivos IoT: ${onlineCount}/${totalDevices} operativos (${accessControls.length} controles de acceso, ${cameras.length} cámaras)` +
+        (offlineList.length > 0 ? ` (Desactivados / por revisar: ${offlineNames.join(', ')}).` : ' (100% operativos).') +
+        `\n- Plataforma Prolicontrol: Base de datos conectada, ${puestosActivos} puestos activos, ${empleadosActivos} empleados activos, ${llamadasEventos24h} eventos IoT (24h) y ${novedadesCriticas} novedades críticas.`;
 
       const report: DailyVerificationReport = {
         date: todayStr,
@@ -211,11 +221,17 @@ export class CatorceSentinelService implements OnModuleInit {
     if (!forceRefresh && this.latestDailyReport && this.latestDailyReport.date === todayStr) {
       return this.latestDailyReport;
     }
-    return this.runDailySystemVerification();
+    if (!this.dailyVerificationInFlight || forceRefresh) {
+      this.dailyVerificationInFlight = this.runDailySystemVerification().finally(() => {
+        this.dailyVerificationInFlight = null;
+      });
+    }
+    return this.dailyVerificationInFlight;
   }
 
   /**
-   * Si hoy aún no se le ha entregado el reporte diario al usuario, lo devuelve y lo marca como entregado hoy.
+   * Si hoy aún no se le ha entregado el reporte diario al usuario, lo devuelve solo si ya está precomputado (0ms).
+   * Nunca bloquea el turno actual ejecutando sondas TCP ni consultas en caliente.
    */
   public async consumePendingDailyReportForUser(user?: any): Promise<DailyVerificationReport | null> {
     const todayStr = new Date().toISOString().slice(0, 10);
@@ -223,9 +239,13 @@ export class CatorceSentinelService implements OnModuleInit {
     if (this.deliveredReportDateByUser.get(userKey) === todayStr) {
       return null;
     }
-    const report = await this.getOrRunDailyVerification(false);
-    this.deliveredReportDateByUser.set(userKey, todayStr);
-    return report;
+    if (this.latestDailyReport && this.latestDailyReport.date === todayStr) {
+      this.deliveredReportDateByUser.set(userKey, todayStr);
+      return this.latestDailyReport;
+    }
+    // Disparar precalculo en segundo plano para el siguiente turno sin frenar esta consulta
+    this.getOrRunDailyVerification(false).catch(() => {});
+    return null;
   }
 
   private probeTcpHost(host: string, port: number, timeoutMs = 1500): Promise<boolean> {
@@ -252,6 +272,12 @@ export class CatorceSentinelService implements OnModuleInit {
     });
   }
 
+  private isDeviceOfflineOrDisabled(d: any): boolean {
+    const st = String(d?.estado || '').toLowerCase();
+    if (d?.configuracion_tecnica?.esta_online === false) return true;
+    return Boolean(st) && st !== 'operativo';
+  }
+
   /**
    * ⏰ AUDITORÍA PERIÓDICA AUTOMÁTICA CADA 12 HORAS (Optimizado para mínimo consumo de recursos)
    * Escanea cámaras desconectadas, turnos sin cubrir, documentos vencidos y novedades críticas.
@@ -263,11 +289,14 @@ export class CatorceSentinelService implements OnModuleInit {
     const newAlerts: ProactiveAlert[] = [];
 
     try {
-      const { data: offlineDevices } = await admin
+      const { data: allDevices, error: devErr } = await admin
         .from('dispositivos_iot')
-        .select('id, nombre_identificador, ip_direccion, estado, marca, puesto:puestos_trabajo(id, nombre, ciudad)')
-        .or('estado.ilike.%offline%,estado.ilike.%inactivo%,estado.ilike.%desconectado%,estado.ilike.%falla%')
-        .limit(15);
+        .select('id, nombre_identificador, ip_direccion, estado, configuracion_tecnica, puesto:puestos_trabajo(id, nombre, ciudad)')
+        .limit(100);
+      if (devErr) {
+        this.logger.warn(`⚠️ Error auditando dispositivos_iot: ${devErr.message}`);
+      }
+      const offlineDevices = (allDevices || []).filter((d: any) => this.isDeviceOfflineOrDisabled(d)).slice(0, 15);
 
       if (offlineDevices && offlineDevices.length > 0) {
         const devCount = offlineDevices.length;

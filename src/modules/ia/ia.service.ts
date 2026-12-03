@@ -4,55 +4,31 @@ const COMPACT_PROLICONTROL_CATALOG = `
 
 TABLAS Y SERVICIOS EN PROLICONTROL (public):
 
-- turnos: id, puesto_id, subpuesto_id, empleado_id, fecha, hora_inicio, hora_fin, tipo_turno, estado_turno, asignado_por
+- Turnos y Asignaciones: turnos (id, puesto_id, subpuesto_id, empleado_id, fecha, hora_inicio, hora_fin, tipo_turno, estado_turno), asignacion_guardas_puesto (id, puesto_id, subpuesto_id, empleado_id, fecha_asignacion, activo), turnos_reemplazos, turnos_configuracion, conceptos_turno
 
-- asignacion_guardas_puesto: id, puesto_id, subpuesto_id, empleado_id, fecha_asignacion, activo
+- Puestos y Sedes: puestos_trabajo (id, cliente_id, nombre, ciudad, direccion, activo, contrato_id), subpuestos_trabajo (id, puesto_id, nombre, guardas_activos, activo), sedes, ubicaciones
 
-- puestos_trabajo: id, cliente_id, nombre, ciudad, direccion, activo, contrato_id
+- Talento Humano y Disciplinario: empleados (id, nombre_completo, cedula, fecha_nacimiento, telefono, correo, ciudad, rol, activo, asignado, salario_base, eps_id, arl_id, fondo_pension_id, rh), contratos_personal, salarios, aspirantes, aspirantes_intentos_prueba, memorandos, memorandos_empleados, capacitaciones, empleado_capacitaciones, vacaciones, eps, fondos_pension, arl, tipos_curso_vigilancia, tipos_vigilante, verificacion_referencias, consentimientos_empleado
 
-- subpuestos_trabajo: id, puesto_id, nombre, guardas_activos, activo
+- Nómina: nomina_periodos, nomina_empleado, nomina_novedades, nomina_deducciones, nomina_valores_hora
 
-- empleados: id, nombre_completo, cedula, fecha_nacimiento, fecha_expedicion, telefono, correo, ciudad, direccion, rol, activo, asignado, salario_base, eps_id, arl_id, fondo_pension_id, rh
+- Comercial y Facturación: clientes (id, nombre_empresa, nit, telefono, contacto, activo), clientes_potenciales, contratos (id, cliente_id, valor, guardas_activos, fecha_inicio, fecha_fin, estado), cotizaciones, cotizaciones_items, facturas, facturas_items, tipo_servicio
 
-- eps: id, nombre, codigo, created_at, updated_at
+- Alarmas, Pánico y Control de Acceso: alarmas_paneles, alarmas_zonas, alarmas_particiones, alarmas_eventos_historico, boton_panico_eventos, dispositivos_iot (id, puesto_id, nombre_identificador, ip_direccion, sn_serie, estado [ENUM dispositivo_status: 'operativo'|'desactivado'|'mantenimiento' - usa estado::text para ILIKE], apertura_desde_app, configuracion_tecnica [JSONB con keys marca, modelo, tipo ('control_acceso'|'camara'), puerto, esta_online, estado_puerta] -- OJO: NO existen columnas top-level 'marca' ni 'tipo_dispositivo'), listas_acceso, visitantes, visitas_registro, residentes, residentes_vehiculos, asistencia_iot_registros, dispositivos_eventos_historico (timestamp)
 
-- fondos_pension: id, nombre, codigo, created_at, updated_at
+- Rondas, Supervisión, Asistencias y Geocercas: asistencias, rondas_configuracion_puesto, rondas_puntos_control, rondas_ejecuciones_control, rondas_definicion, rondas_ejecucion, rutas_supervision, rutas_supervision_ejecucion, rutas_gps, empleado_ubicaciones, geocercas, geocercas_eventos, visitas_tecnicas_puesto, visitas_preliminares, puestos_estudios_seguridad
 
-- arl: id, nombre, codigo, created_at, updated_at
+- Radio-Operación, Minutas, Comunicaciones y Agenda: minutas, novedades, incidentes, reportes_puestos_operativos, reporte_puestos_detalle, reporte_puestos_chequeos, comunicaciones_historial, notificaciones_envios, correos_corporativos, calendario_eventos, festivos_colombia
 
-- aspirantes: id, nombre_completo, cedula, estado_proceso
+- Logística, Dotaciones y Vehículos: articulos_dotacion, articulos_dotacion_variantes, categorias_dotacion, dotaciones_empleado, entregas_inventario, inventario_movimientos, inventario_puesto, proveedores, vehiculos, supervisor_vehiculos
 
-- asistencias: id, turno_id, empleado_id, tipo_marca, timestamp, latitud_entrada, longitud_entrada
-
-- clientes: id, nombre_empresa, nit, telefono, contacto, activo
-
-- contratos: id, cliente_id, valor, guardas_activos, fecha_inicio, fecha_fin, estado
-
-- minutas: id, puesto_id, subpuesto_id, titulo, contenido, descripcion, tipo_novedad, nivel_riesgo, persona_involucrada, fecha, hora
-
-- novedades: id, puesto_id, tipo, descripcion, fecha_reporte, estado
-
-- incidentes: id, puesto_id, tipo_incidente, descripcion, fecha_incidente, nivel_gravedad, estado
-
-- vacaciones: id, empleado_id, fecha_inicio, fecha_fin, dias_tomados, estado
-
-- capacitaciones: id, nombre, descripcion, duracion_horas, fecha_programada
-
-- vehiculos: id, placa, marca, modelo, tipo_vehiculo, estado
-
-- inventario_puesto: id, puesto_id, articulo_id, cantidad, estado
-
-- pqrsf: id, cliente_id, tipo, asunto, descripcion, estado, prioridad
-
-- dispositivos_iot: id, puesto_id, nombre_identificador, ip_direccion, marca, tipo_dispositivo, estado, apertura_desde_app
-
-- comunicaciones / notificaciones / memorandos: id, titulo, contenido, destinatario_id
+- Atención, Documentos, BI y Sistema: pqrsf, pqrsf_respuestas, encuestas, documentos_generados, plantillas_documentos, firmas_documentos, auditoria, feature_flags, jobs, configuraciones
 
 `;
 
 
 
-import { Injectable, Logger, BadRequestException } from '@nestjs/common';
+import { Injectable, Logger, BadRequestException, Optional } from '@nestjs/common';
 
 import { GeminiService } from './gemini.service';
 
@@ -60,11 +36,19 @@ import { SupabaseService } from '../supabase/supabase.service';
 
 import { CatorceBrainService } from './catorce-brain.service';
 import { CatorceSentinelService } from './catorce-sentinel.service';
+import { CatorceToolsService, CatorceToolContext } from './catorce-tools.service';
+import { correctOperationalQuery } from './catorce-nlp.util';
 
 import { schema } from './schema';
 import * as crypto from 'crypto';
 
 
+
+export type CatorceStreamEvent =
+  | { type: 'status'; activity: string }
+  | { type: 'delta'; text: string }
+  | { type: 'done'; payload: any }
+  | { type: 'error'; message: string };
 
 @Injectable()
 
@@ -150,6 +134,7 @@ export class IaService {
 
     private readonly catorceBrain: CatorceBrainService,
     private readonly catorceSentinel: CatorceSentinelService,
+    @Optional() private readonly catorceTools?: CatorceToolsService,
 
   ) {}
 
@@ -207,9 +192,42 @@ export class IaService {
 
    */
 
-  async processQuery(userQuery: string, user: any, canal: string = 'texto', clientConversationHistory?: { role: string; text: string }[]) {
+  async processQuery(
+    userQuery: string,
+    user: any,
+    canal: string = 'texto',
+    clientConversationHistory?: { role: string; text: string }[],
+  ) {
+    return this.processQueryCore(userQuery, user, canal, clientConversationHistory);
+  }
+
+  async processQueryStream(
+    userQuery: string,
+    user: any,
+    canal: string = 'texto',
+    clientConversationHistory: { role: string; text: string }[] | undefined,
+    emit: (evt: CatorceStreamEvent) => void,
+  ) {
+    try {
+      const result = await this.processQueryCore(userQuery, user, canal, clientConversationHistory, emit);
+      emit({ type: 'done', payload: result });
+      return result;
+    } catch (err: any) {
+      emit({ type: 'error', message: err?.message || 'Error al procesar la consulta en CATORCE.' });
+      throw err;
+    }
+  }
+
+  private async processQueryCore(
+    userQuery: string,
+    user: any,
+    canal: string = 'texto',
+    clientConversationHistory?: { role: string; text: string }[],
+    emit?: (evt: CatorceStreamEvent) => void,
+  ) {
 
     const startTime = Date.now();
+    emit?.({ type: 'status', activity: 'Analizando solicitud en Prolicontrol...' });
 
     try {
 
@@ -257,15 +275,9 @@ export class IaService {
 
 
 
-      const qNorm = userQuery
-
-        .toLowerCase()
-
-        .normalize('NFD')
-
-        .replace(/[\u0300-\u036f]/g, '')
-
-        .trim();
+      const nlpNorm = correctOperationalQuery(userQuery);
+      const correctedQuery = nlpNorm.correctedText || userQuery;
+      const qNorm = nlpNorm.normalizedText;
 
 
 
@@ -306,9 +318,14 @@ export class IaService {
       // =========================================================================
       // 0-0: SALUDOS Y LLAMADO POR NOMBRE ("CATORCE" O "14") ULTRA-VELOZ (<30ms)
       // =========================================================================
+      const greetingRemainder = qNorm
+        .replace(/^(?:hola|buenos dias|buenas tardes|buenas noches|buen dia|saludos|oye|hey)\b\s*/gi, '')
+        .replace(/\b(?:catorce|14|hola|buenos dias|buenas tardes|buenas noches|buen dia|saludos|oye|hey|como estas|como esta|como te va|que tal|como va todo|estas ahi|me escuchas|por favor)\b/gi, '')
+        .replace(/[¿?¡!,.:;\s]+/g, '')
+        .trim();
       const isPureGreeting =
         /^(hola|buenos dias|buenas tardes|buenas noches|buen dia|como estas|como esta|como te va|que tal|como va todo|hola catorce|hola 14|oye catorce|oye 14|hey catorce|hey 14|catorce|14|saludos|estas ahi|me escuchas)\b/i.test(qNorm) &&
-        !/\b(contrato|minuta|turno|empleado|puesto|dispositivo|alarma|cabrachi|crear|inactivar|novedad|guarda|informe|auditoria|buscar|reinicia|reiniciar|reboot|abre|abrir|cierra|cerrar)\b/i.test(qNorm) &&
+        greetingRemainder.length === 0 &&
         qNorm.length < 50;
 
       if (isPureGreeting) {
@@ -660,7 +677,7 @@ export class IaService {
       // =========================================================================
       // 0-0B: CONTROL FISICO REMOTO DE PUERTAS Y ACCESOS IOT (BRAZOS CATORCE-IOT + REBOOT SEGURO)
       // =========================================================================
-      const parsedDoorCmd = this.catorceBrain.parseDoorCommandAndId(userQuery);
+      const parsedDoorCmd = this.catorceBrain.parseDoorCommandAndId(correctedQuery);
       const mentionsAccessNoun =
         /\b(puerta|puertas|acceso|accesos|control|controles|dispositivo|dispositivos|equipo|equipos|terminal|terminales|porton|portones|torniquete|torniquetes|talanquera|biometrico|biometricos|citofono|entrada|salida|porteria|hikvision|dahua|rele)\b/i.test(qNorm);
       const isDoorReadOnlyQuestion =
@@ -712,7 +729,7 @@ export class IaService {
       if (parsedDoorCmd.command && parsedDoorCmd.command !== 'bloqueado-formateo' && mentionsAccessNoun && !isDoorReadOnlyQuestion) {
         const doorRes = await this.catorceBrain.toolControlarPuerta(
           {
-            targetQuery: userQuery,
+            targetQuery: correctedQuery,
             doorId: parsedDoorCmd.doorId,
             command: parsedDoorCmd.command,
             applyAll: parsedDoorCmd.applyAll,
@@ -2580,20 +2597,13 @@ ${
       // =========================================================================
 
       const isAccessControlTelemetry =
-
-        /\b(cuantos controles|cuantos dispositivos|total de controles|total de dispositivos|estado de las puertas|estado de puertas|estado general de los controles de acceso|resumen de los controles de acceso|como estan los controles de acceso)\b/i.test(qNorm) &&
-
+        /\b(cuantos controles|cuantos dispositivos|total de controles|total de dispositivos|cuantas camaras|total de camaras|estado de las puertas|estado de puertas|estado general de los controles de acceso|resumen de los controles de acceso|como estan los controles de acceso|estado de los dispositivos)\b/i.test(qNorm) &&
         !/\b(crear|agregar|modificar|insertar)\b/i.test(qNorm);
 
-
-
       if (isAccessControlTelemetry) {
-
         const telemetry = await this.catorceBrain.getRealtimeBrainTelemetry(user);
-
-        const k = telemetry.kpis;
-
-        const msg = `${activeUserName}, le informo que en este momento tenemos registrados un total de ${k.controlesAccesoTotal} dispositivos de control de acceso IoT en la plataforma Prolicontrol. De estos equipos, ${k.dispositivosOnline} se encuentran en linea y operativos con comunicacion activa, mientras que el estado general reportado para las puertas asociadas es cerrado y asegurado. ${activeUserName}, desea que revisemos el detalle operativo o de red de algun dispositivo en particular?`;
+        const k = telemetry.kpis as any;
+        const msg = `${activeUserName}, le informo que tenemos registrados un total de ${k.dispositivosIotTotal ?? k.controlesAccesoTotal} dispositivos IoT en Prolicontrol (${k.controlesAccesoTotal} controles de acceso y ${k.camarasTotal ?? 0} cámaras). De estos equipos, ${k.dispositivosOnline} están operativos y en línea y ${Math.max(0, (k.dispositivosIotTotal ?? k.controlesAccesoTotal) - k.dispositivosOnline)} figuran desactivados o fuera de línea. ¿Desea ver el detalle o la red de algún dispositivo en particular?`;
 
 
 
@@ -2723,7 +2733,7 @@ ${
       // =========================================================================
       // 1️⃣ DETECCIÓN INTELIGENTE DE ENSEÑANZA, MEMORIA Y REGLAS OPERATIVAS
       // =========================================================================
-      const teachingCmd = this.detectExplicitTeachingCommand(userQuery, qNorm);
+      const teachingCmd = this.detectExplicitTeachingCommand(correctedQuery, qNorm);
       if (teachingCmd) {
         if (teachingCmd.mode === 'start_mode') {
           await this.catorceBrain.saveWorkingMemory(user, {
@@ -2791,15 +2801,36 @@ ${
 
       // =========================================================================
 
-      const [telemetry, serverHistory, brainMatches] = await Promise.all([
+      emit?.({ type: 'status', activity: 'Consultando telemetría y Segundo Cerebro...' });
+      const tCtxStart = Date.now();
+      const [telemetry, serverHistory, brainMatches, activeDirectives] = await Promise.all([
 
         this.catorceBrain.getRealtimeBrainTelemetry(user),
 
         this.catorceBrain.getRecentConversationHistory(user),
 
-        this.catorceBrain.searchCorporateBrain(userQuery),
+        this.catorceBrain.searchCorporateBrain(correctedQuery),
+
+        this.catorceBrain.getActiveLearnedDirectives(user),
 
       ]);
+      const contextMs = Date.now() - tCtxStart;
+      const entityResolution = this.catorceBrain.resolveQueryEntitiesAndContext(
+        correctedQuery,
+        user,
+        telemetry,
+      );
+      const directivesSection = this.formatLearnedDirectivesForPrompt(activeDirectives);
+      const entityAndNlpSection = [
+        nlpNorm.corrections.length > 0
+          ? `INTERPRETACIÓN NORMALIZADA (errores ortográficos corregidos): "${correctedQuery}"`
+          : '',
+        entityResolution.contextHintText
+          ? `CONTEXTO ACTIVO Y ENTIDADES DETECTADAS (úsalas si el usuario dice "esa puerta", "ahí", "ese puesto", etc.): ${entityResolution.contextHintText}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
 
 
 
@@ -2864,6 +2895,148 @@ ${
       }
 
 
+
+      // =========================================================================
+
+      // 3️⃣-NATIVE: GEMINI FUNCTION CALLING NATIVO + AUTO-CORRECCIÓN SQL + STREAMING EN 1 SESIÓN
+
+      // =========================================================================
+
+      if (this.catorceTools && process.env.CATORCE_NATIVE_TOOLS !== 'false') {
+        const wantsPdf = /\b(pdf|documento pdf|informe en pdf|exportar a pdf|descargar pdf|genera un pdf)\b/i.test(qNorm);
+        const isAffirmative = /^(s[ií]|confirmo|confirmar|procede|cr[eé]alo|cr[eé]elo|adelante|de acuerdo|claro|dale|por supuesto|h[aá]zlo|ok|ejecuta|autorizo)(?![a-záéíóúñ])/i.test(userQuery.trim());
+        const lastTurn = (recentHistory || []).slice(-1)[0]?.text || '';
+        const wasAwaitingConfirmation =
+          lastTurn.toLowerCase().includes('confirma si procedo') ||
+          lastTurn.toLowerCase().includes('procedo con el registro');
+
+        const toolCtx: CatorceToolContext = {
+          user,
+          userQuery,
+          canal,
+          isAffirmative,
+          wasAwaitingConfirmation,
+          activatedNodes: [...activatedNodes],
+          toolsUsed: [...toolsUsed],
+          executedSql: '',
+          sqlRows: [],
+        };
+
+        const vocativeInstruction = vocativeCtrl.includeThisTurn
+          ? `Puedes mencionar respetuosamente "${activeUserName}" una sola vez con trato formal de usted (sin usar "jefe").`
+          : `Mantén trato formal de usted y máximo respeto, pero NO menciones "${activeUserName}" ni "Ing. Solarte" ni "Ingeniero" en este mensaje.`;
+
+        const nativeSystemInstruction = [
+          `Eres CATORCE (14), la Inteligencia Artificial Central y Segundo Cerebro de PROLISEG LTDA en Prolicontrol.`,
+          `Hoy es ${new Date().toISOString().slice(0, 10)}. Usuario actual: "${activeUserName}" (Rol: ${user?.rol || 'superusuario'}, ID: ${user?.id || 1}).`,
+          `REGLAS: 1) ${vocativeInstruction}`,
+          `2) NUNCA uses emojis. Sé concisa (2 a 4 oraciones directas con datos reales), profesional y empática.`,
+          `3) CERO ALUCINACIONES: si un dato exacto (IP, cédula, teléfono, cumpleaños, listado, detalle) no está textual en la telemetría adjunta, DEBES llamar a "ejecutar_sql_consulta" usando las tablas del catálogo. Si SQL devuelve error, corrígelo y vuelve a intentar.`,
+          `4) NUNCA ejecutes DELETE/DROP/TRUNCATE ni crees usuarios/credenciales ni modifiques roles/permisos/bóveda. Para programar turnos/reemplazos sin confirmación previa, presenta la propuesta y pregunta "¿Me confirma si procedo con el registro oficial en la base de datos de Prolicontrol?".`,
+          `5) Tienes herramientas nativas para TODOS los módulos de Prolicontrol: usar "gestionar_alarmas_y_panico", "gestionar_comercial_y_facturacion", "gestionar_nomina_y_salarios", "gestionar_rondas_rutas_y_supervision", "gestionar_radio_y_comunicaciones", "gestionar_visitantes_residentes_y_listas", "gestionar_talento_humano_y_memorandos", "gestionar_inventario_dotaciones_y_vehiculos", "gestionar_pqrsf_y_encuestas", "consultar_bi_reportes_y_sistema", "controlar_puerta", "crear_minuta_novedad", "operacion_bd_prolicontrol" y "ejecutar_sql_consulta".`,
+          `6) COMPRENSIÓN Y AUTONOMÍA: si el mensaje tiene errores de ortografía, dictado de voz partido o referencias implícitas ("esa puerta", "ponle novedad ahí"), usa la INTERPRETACIÓN NORMALIZADA y el CONTEXTO ACTIVO Y ENTIDADES DETECTADAS para resolver y ejecutar sin pedir datos que ya están en contexto.`,
+          directivesSection,
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+        const compactTelemetry = this.buildCompactTelemetryPromptSection(
+          correctedQuery,
+          qNorm,
+          activatedNodes,
+          telemetry,
+          brainMatches,
+          activeUserName,
+        );
+
+        const nativePrompt = [
+          `CONTEXTO RECIENTE:\n${historyFormatted || 'Inicio de conversación.'}`,
+          entityAndNlpSection,
+          `TELEMETRÍA PROLICONTROL:\n${compactTelemetry}`,
+          COMPACT_PROLICONTROL_CATALOG,
+          `MENSAJE ACTUAL DEL USUARIO: "${userQuery}"`,
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+
+        const tNativeStart = Date.now();
+        emit?.({ type: 'status', activity: 'Analizando con herramientas Prolicontrol...' });
+
+        try {
+          const toolLabelMap: Record<string, string> = {
+            ejecutar_sql_consulta: 'Consultando base de datos PostgreSQL...',
+            buscar_segundo_cerebro: 'Consultando Segundo Cerebro...',
+            controlar_puerta: 'Operando control de acceso IoT...',
+            crear_minuta_novedad: 'Registrando minuta operativa...',
+            operacion_bd_prolicontrol: 'Actualizando registros en Prolicontrol...',
+            consultar_contrato: 'Consultando contratos...',
+            consultar_camaras_desconectadas: 'Auditando cámaras y dispositivos IoT...',
+            consultar_documentos_vencidos: 'Verificando documentos y seguridad social...',
+            gestionar_alarmas_y_panico: 'Consultando Central de Alarmas y Pánico...',
+            gestionar_comercial_y_facturacion: 'Consultando Cotizaciones y Facturación...',
+            gestionar_nomina_y_salarios: 'Consultando Nómina y Salarios...',
+            gestionar_rondas_rutas_y_supervision: 'Auditando Rondas, Rutas y Supervisión...',
+            gestionar_radio_y_comunicaciones: 'Operando Radio-Operación y Comunicaciones...',
+            gestionar_visitantes_residentes_y_listas: 'Verificando Visitantes, Residentes y Listas...',
+            gestionar_talento_humano_y_memorandos: 'Gestionando Talento Humano y Memorandos...',
+            gestionar_inventario_dotaciones_y_vehiculos: 'Consultando Inventario, Dotaciones y Vehículos...',
+            gestionar_pqrsf_y_encuestas: 'Gestionando PQRSF y Encuestas...',
+            consultar_bi_reportes_y_sistema: 'Consultando BI, Reportes y Sistema...',
+          };
+
+          const loopRes = await this.geminiService.runToolLoop({
+            prompt: nativePrompt,
+            systemInstruction: nativeSystemInstruction,
+            functionDeclarations: this.catorceTools.getFunctionDeclarations(),
+            executeTool: (name, args) => this.catorceTools!.executeTool(name, args, toolCtx),
+            maxIterations: 4,
+            temperature: 0.2,
+            maxOutputTokens: 550,
+            timeoutMs: 9000,
+            onToolStart: (toolName) => {
+              emit?.({
+                type: 'status',
+                activity: toolLabelMap[toolName] || `Ejecutando ${toolName}...`,
+              });
+            },
+            onDelta: emit ? (delta) => emit({ type: 'delta', text: delta }) : undefined,
+          });
+
+          if (loopRes.text) {
+            const nativeMs = Date.now() - tNativeStart;
+            return await this.buildFinalCatorceResponse({
+              rawMessage: loopRes.text,
+              userQuery,
+              user,
+              userName,
+              activeUserName,
+              canal,
+              vocativeIncludeThisTurn: vocativeCtrl.includeThisTurn,
+              pendingDailyReport,
+              telemetry,
+              activatedNodes: toolCtx.activatedNodes,
+              toolsUsed: toolCtx.toolsUsed,
+              executedSql: toolCtx.executedSql,
+              customSqlResult: toolCtx.sqlRows,
+              wantsPdf,
+              auditCodeOverride: toolCtx.auditCode,
+              actionExecutedOverride: toolCtx.actionExecuted,
+              awaitingFollowUp: toolCtx.awaitingFollowUp,
+              extraData: toolCtx.resultData,
+              startTime,
+              timings: {
+                contextMs,
+                llmPlanMs: nativeMs,
+                sqlMs: 0,
+                llmSynthMs: 0,
+                toolCalls: loopRes.toolCallsCount,
+              },
+            });
+          }
+        } catch (nativeErr: any) {
+          this.logger.debug(`ℹ️ Fallback a orquestador JSON clásico tras native tools: ${nativeErr?.message}`);
+        }
+      }
 
       // =========================================================================
 
@@ -2979,53 +3152,15 @@ REGLAS OBLIGATORIAS DE OPERACIÓN Y TRATO:
 
 
 
-CONTEXTO DE LA CONVERSACIÓN RECIENTE (Sigue el hilo con exactitud):
+${directivesSection ? `${directivesSection}\n\n` : ''}CONTEXTO DE LA CONVERSACIÓN RECIENTE (Sigue el hilo con exactitud):
 
 ${historyFormatted || "Inicio de conversación."}
 
-
+${entityAndNlpSection ? `${entityAndNlpSection}\n` : ''}
 
 📊 TELEMETRÍA EN VIVO DE PROLICONTROL:
 
-- Puestos Activos: ${telemetry.kpis.puestosActivos} puestos principales y ${telemetry.kpis.subpuestosActivos} subpuestos (${JSON.stringify(
-
-        telemetry.detalles.puestos.slice(0, 25).map((p: any) => ({ id: p.id, nombre: p.nombre, ciudad: p.ciudad })),
-
-      )})
-
-- Empleados Activos: ${telemetry.kpis.empleadosActivos} empleados (${telemetry.kpis.empleadosAsignados} asignados)
-
-- Seguridad Social: ${telemetry.kpis.epsRegistradas || 0} EPS registradas (${JSON.stringify(telemetry.detalles.eps)}), ${telemetry.kpis.fondosPensionRegistrados || 0} Fondos de Pensión (${JSON.stringify(telemetry.detalles.fondosPension)}), ${telemetry.kpis.arlRegistradas || 0} ARL (${JSON.stringify(telemetry.detalles.arl)})
-
-- Turnos y Programación Reciente: ${telemetry.kpis.turnosRegistrados || 0} turnos registrados (${JSON.stringify((telemetry.detalles.turnosRecientes || []).slice(0, 10).map((t: any) => ({ id: t.id, fecha: t.fecha, horario: `${t.hora_inicio}-${t.hora_fin}`, tipo: t.tipo_turno, puesto: t.puesto?.nombre, guarda: t.empleado?.nombre_completo })))}).
-
-- Reemplazos y Relevos: ${telemetry.kpis.reemplazosPendientes || 0} reemplazos pendientes (${JSON.stringify((telemetry.detalles.reemplazosRecientes || []).slice(0, 8))}).
-
-- Vacaciones: ${telemetry.kpis.vacacionesRegistradas} registradas. Próximos: ${JSON.stringify(
-
-        telemetry.detalles.quienesSiguenVacaciones.slice(0, 8),
-
-      )}
-
-- Clientes Activos: ${telemetry.kpis.clientesActivos} clientes (${JSON.stringify(
-
-        telemetry.detalles.clientes.slice(0, 75).map((c: any) => ({ id: c.id, nombre: c.nombre_empresa })),
-
-      )})
-
-- Contratos Vigentes: ${telemetry.kpis.contratosActivos} contratos (${telemetry.kpis.guardasContratadosTotal} guardas contratados)
-
-- Controles de Acceso IoT: ${telemetry.kpis.controlesAccesoTotal} dispositivos (${telemetry.kpis.dispositivosOnline} en línea: ${JSON.stringify(
-
-        telemetry.detalles.controlesAcceso.slice(0, 12),
-
-      )})
-
-- Minutas Recientes: ${JSON.stringify(telemetry.detalles.minutasRecientes.slice(0, 5))}
-
-${brainMatches.length > 0 ? `- Segundo Cerebro: ${JSON.stringify(brainMatches.map((b: any) => ({ titulo: b.titulo, categoria: b.categoria, resumen: b.resumen, extracto: b.fragmento })))}` : ''}
-
-${telemetry.userContext?.memoriasActivas?.length > 0 ? `- Memoria Contextual Personalizada del Usuario (${activeUserName}): ${JSON.stringify(telemetry.userContext.memoriasActivas.map((m: any) => ({ clave: m.clave, hecho: m.hecho_recordado, importancia: m.importancia })))}` : ''}
+${this.buildCompactTelemetryPromptSection(correctedQuery, qNorm, activatedNodes, telemetry, brainMatches, activeUserName)}
 
 
 
@@ -3140,11 +3275,17 @@ Responde ÚNICAMENTE con el objeto JSON válido.`;
 
 
 
+      emit?.({ type: 'status', activity: 'Orquestando consulta...' });
+      const tLlmPlanStart = Date.now();
       try {
 
         const rawPlan = await this.geminiService.generateStructuredOrNatural(
 
           `${orchestratorPrompt}\n\n${COMPACT_PROLICONTROL_CATALOG}`,
+
+          undefined,
+
+          { jsonMode: true, maxOutputTokens: 700, temperature: 0.15, timeoutMs: 8000 },
 
         );
 
@@ -3161,6 +3302,7 @@ Responde ÚNICAMENTE con el objeto JSON válido.`;
         this.logger.debug(`ℹ️ Fallback heurístico en orquestador CATORCE: ${e.message}`);
 
       }
+      const llmPlanMs = Date.now() - tLlmPlanStart;
 
 
 
@@ -3582,9 +3724,11 @@ Responde ÚNICAMENTE con el objeto JSON válido.`;
 
       let executedSql = '';
 
-
+      const tSqlStart = Date.now();
 
       if (plan.customSelectSql && this.catorceBrain.isReadOnlySelect(String(plan.customSelectSql))) {
+
+        emit?.({ type: 'status', activity: 'Consultando base de datos PostgreSQL...' });
 
         executedSql = String(plan.customSelectSql).trim().replace(/;$/, '');
 
@@ -3598,13 +3742,15 @@ Responde ÚNICAMENTE con el objeto JSON válido.`;
 
       let doorStatusDetail: any = null;
 
-      if (activatedNodes.includes('accesos')) {
+      if (activatedNodes.includes('accesos') && customSqlResult.length === 0 && !plan.directAnswer) {
 
         doorStatusDetail = await this.catorceBrain.checkDoorsAndAccessControlStatus('', user);
 
         toolsUsed.push('CATORCE-IOT:checkDoorsAndAccessControlStatus');
 
       }
+
+      const sqlMs = Date.now() - tSqlStart;
 
 
 
@@ -3618,22 +3764,29 @@ Responde ÚNICAMENTE con el objeto JSON válido.`;
           : `Responde como **CATORCE** (14), el Segundo Cerebro de **PROLISEG LTDA**. ${vocativeRuleText} Usa los datos reales de la telemetría y de las consultas SQL. TOTALMENTE PROHIBIDO EL USO DE EMOJIS.`;
 
       let finalMessage = '';
+      const tSynthStart = Date.now();
 
       if (plan.directAnswer && customSqlResult.length === 0) {
         finalMessage = String(plan.directAnswer).trim();
+        if (finalMessage) {
+          emit?.({ type: 'delta', text: finalMessage });
+        }
       } else if (customSqlResult.length > 0) {
+        emit?.({ type: 'status', activity: 'Redactando respuesta con datos reales...' });
         // ⚡ SÍNTESIS ULTRA-RÁPIDA DE SQL (~300ms): prompt compacto solo con los resultados de la consulta
         const fastSqlPrompt = `Eres CATORCE (14), IA de PROLISEG LTDA en Prolicontrol.
 ${vocativeRuleText}
 Responde en español, con tono ejecutivo, conciso (máximo 2 a 4 oraciones claras) y SIN EMOJIS a la pregunta del usuario usando únicamente estos datos reales de PostgreSQL:
 Pregunta: "${userQuery}"
 Resultado SQL (${customSqlResult.length} registros): ${JSON.stringify(customSqlResult.slice(0, 30))}`;
-        try {
-          finalMessage = await this.geminiService.generateStructuredOrNatural(fastSqlPrompt);
-        } catch {
-          finalMessage = this.buildDeterministicCatorceResponse(userQuery, telemetry, activeUserName, customSqlResult);
-        }
+        finalMessage = await this.synthesizeWithOptionalStream(
+          fastSqlPrompt,
+          { maxOutputTokens: 350, temperature: 0.25, timeoutMs: 7000 },
+          () => this.buildDeterministicCatorceResponse(userQuery, telemetry, activeUserName, customSqlResult),
+          emit,
+        );
       } else {
+        emit?.({ type: 'status', activity: 'Redactando respuesta...' });
         const responsePrompt = `
 Eres **CATORCE** (14), la Inteligencia Artificial Central y Segundo Cerebro de **PROLISEG LTDA** en **Prolicontrol**.
 REGLA DE TRATO: ${vocativeRuleText}
@@ -3641,167 +3794,35 @@ Responde con tono femenino, profesional, empático y directo. NUNCA repitas inst
 ${offTopicInstruction}
 TELEMETRÍA RESUMIDA: Puestos Activos: ${telemetry.kpis.puestosActivos}, Empleados Activos: ${telemetry.kpis.empleadosActivos} (${telemetry.kpis.empleadosAsignados} asignados), Clientes: ${telemetry.kpis.clientesActivos}, Contratos: ${telemetry.kpis.contratosActivos}, Controles de Acceso: ${telemetry.kpis.controlesAccesoTotal} (${telemetry.kpis.dispositivosOnline} en línea).
 ${doorStatusDetail ? `Controles de Acceso: ${JSON.stringify(doorStatusDetail.dispositivos.slice(0, 15))}` : ''}
-${brainMatches.length > 0 ? `Segundo Cerebro: ${JSON.stringify(brainMatches.slice(0, 4).map((b: any) => ({ titulo: b.titulo, resumen: b.resumen, procedimiento: b.fragmento })))}` : ''}
+${brainMatches.length > 0 ? `Segundo Cerebro: ${JSON.stringify(brainMatches.slice(0, 4).map((b: any) => ({ titulo: b.titulo, resumen: b.resumen, procedimiento: String(b.fragmento || '').slice(0, 650) })))}` : ''}
 Mensaje del usuario: "${userQuery}"`;
-        try {
-          finalMessage = await this.geminiService.generateStructuredOrNatural(responsePrompt);
-        } catch {
-          finalMessage = this.buildDeterministicCatorceResponse(userQuery, telemetry, activeUserName, customSqlResult);
-        }
+        finalMessage = await this.synthesizeWithOptionalStream(
+          responsePrompt,
+          { maxOutputTokens: 400, temperature: 0.3, timeoutMs: 7000 },
+          () => this.buildDeterministicCatorceResponse(userQuery, telemetry, activeUserName, customSqlResult),
+          emit,
+        );
       }
+      const llmSynthMs = Date.now() - tSynthStart;
 
-      // Sanitización estricta de meta-instrucciones, trato natural al usuario y erradicación total de emojis
-      finalMessage = finalMessage
-        .replace(/^(lee\s+(esto\s+)?(en\s+español|con\s+voz|de\s+forma)[^:\n]*[:\n]+)/i, '')
-        .replace(/\b(oscar\s+javier\s+solarte(\s+araujo)?|oscar\s+javier|oscar\s+solarte)\b/gi, activeUserName)
-        .replace(/[\u{1F600}-\u{1F64F}\u{1F300}-\u{1F5FF}\u{1F680}-\u{1F6FF}\u{1F700}-\u{1F77F}\u{1F780}-\u{1F7FF}\u{1F800}-\u{1F8FF}\u{1F900}-\u{1F9FF}\u{1FA00}-\u{1FA6F}\u{1FA70}-\u{1FAFF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}\u{2300}-\u{23FF}\u{2B50}\u{200D}\u{FE0F}]/gu, '')
-        .replace(/\s+/g, ' ')
-        .trim();
-
-      finalMessage = this.stripRedundantVocativeIfNeeded(finalMessage, activeUserName, vocativeCtrl.includeThisTurn);
-
-      if (pendingDailyReport) {
-        finalMessage += `\n\nPor cierto, ya realicé la verificación diaria de hoy: ${pendingDailyReport.spokenSummary}`;
-      }
-
-      // ⚡ Auditoría no bloqueante en segundo plano (0ms de espera para el usuario)
-      const fastAuditCode = `AUD-CAT-${Date.now().toString().slice(-6)}`;
-      this.catorceBrain.recordAudit({
+      return await this.buildFinalCatorceResponse({
+        rawMessage: finalMessage,
+        userQuery,
         user,
-        subagente: 'CATORCE-CORE',
-        accion: plan.wantsPdf ? 'GENERAR_DOCUMENTO_PDF' : 'CONSULTA_OMNISCIENTE_PROLICONTROL',
-        modulo: activatedNodes.join(','),
-        tablaDestino: 'ia_brain.conversaciones',
-        registroId: 'LIVE',
-        comandoOriginal: userQuery,
-        parametros: { canal, activatedNodes, wantsPdf: plan.wantsPdf },
-        resultado: { kpis: telemetry.kpis },
+        userName,
+        activeUserName,
         canal,
-        background: true,
-      }).catch(() => {});
-      const audit = { codigo_auditoria: fastAuditCode };
-
-
-
-      // Si el usuario pidió generar un PDF, empaquetamos el documento PDF oficial de PROLISEG LTDA
-
-      let pdfDocument: any = undefined;
-
-      if (plan.wantsPdf) {
-
-        toolsUsed.push('CATORCE-PDF:generatePdfDocument');
-
-        const rowsSource =
-
-          customSqlResult.length > 0
-
-            ? customSqlResult.slice(0, 50)
-
-            : activatedNodes.includes('puestos')
-
-            ? telemetry.detalles.puestos
-
-            : activatedNodes.includes('vacaciones')
-
-            ? telemetry.detalles.quienesSiguenVacaciones
-
-            : activatedNodes.includes('clientes')
-
-            ? telemetry.detalles.clientes
-
-            : activatedNodes.includes('accesos')
-
-            ? telemetry.detalles.controlesAcceso
-
-            : telemetry.detalles.minutasRecientes;
-
-
-
-        const columns = rowsSource.length > 0 ? Object.keys(rowsSource[0]).slice(0, 6) : ['Concepto', 'Valor'];
-
-        const rows =
-
-          rowsSource.length > 0
-
-            ? rowsSource.map((r: any) => columns.map((col) => String(r[col] ?? '')))
-
-            : [
-
-                ['Puestos Activos', String(telemetry.kpis.puestosActivos)],
-
-                ['Empleados Activos', String(telemetry.kpis.empleadosActivos)],
-
-                ['Clientes Activos', String(telemetry.kpis.clientesActivos)],
-
-                ['Contratos Vigentes', String(telemetry.kpis.contratosActivos)],
-
-                ['Controles de Acceso IoT', String(telemetry.kpis.controlesAccesoTotal)],
-
-              ];
-
-
-
-        pdfDocument = {
-
-          filename: `PROLISEG_CATORCE_${Date.now()}.pdf`,
-
-          title: 'REPORTE OFICIAL — PROLISEG LTDA',
-
-          subtitle: `Generado autónomamente por CATORCE IA para ${userName}`,
-
-          auditCode: audit.codigo_auditoria,
-
-          generatedAt: new Date().toLocaleString('es-CO'),
-
-          summary: finalMessage.replace(/[*#`]/g, ''),
-
-          columns,
-
-          rows,
-
-        };
-
-      }
-
-
-
-      this.catorceBrain.appendConversationTurn(user, userQuery, finalMessage, canal, activatedNodes, toolsUsed);
-
-
-
-      // Retorno inmediato con voz neural de fragmento inicial
-
-      const audioDataUrl = await this.generateVoiceIfRequested(finalMessage, canal);
-
-
-
-      return {
-
-        ok: true,
-
-        assistant: 'CATORCE',
-
-        auditCode: audit.codigo_auditoria,
-
-        sql: executedSql || undefined,
-
-        data: customSqlResult.length > 0 ? customSqlResult : undefined,
-
-        pdfDocument,
-
-        telemetryKpis: telemetry.kpis,
-
-        activatedNodes: Array.from(new Set(activatedNodes)),
-
+        vocativeIncludeThisTurn: vocativeCtrl.includeThisTurn,
+        pendingDailyReport,
+        telemetry,
+        activatedNodes,
         toolsUsed,
-
-        message: finalMessage,
-
-        audioDataUrl,
-
-        latencyMs: Date.now() - startTime,
-
-      };
+        executedSql,
+        customSqlResult,
+        wantsPdf: Boolean(plan.wantsPdf),
+        startTime,
+        timings: { contextMs, llmPlanMs, sqlMs, llmSynthMs },
+      });
 
     } catch (err: any) {
 
@@ -3814,6 +3835,288 @@ Mensaje del usuario: "${userQuery}"`;
   }
 
 
+
+  /**
+   * Normaliza, audita en segundo plano, empaqueta PDF si aplica y retorna la respuesta final unificada de CATORCE.
+   */
+  private async buildFinalCatorceResponse(params: {
+    rawMessage: string;
+    userQuery: string;
+    user: any;
+    userName: string;
+    activeUserName: string;
+    canal: string;
+    vocativeIncludeThisTurn: boolean;
+    pendingDailyReport: any;
+    telemetry: any;
+    activatedNodes: string[];
+    toolsUsed: string[];
+    executedSql: string;
+    customSqlResult: any[];
+    wantsPdf: boolean;
+    auditCodeOverride?: string;
+    actionExecutedOverride?: string;
+    awaitingFollowUp?: boolean;
+    extraData?: any[];
+    startTime: number;
+    timings: { contextMs: number; llmPlanMs: number; sqlMs: number; llmSynthMs: number; toolCalls?: number };
+  }) {
+    let finalMessage = String(params.rawMessage || '')
+      .replace(/^(lee\s+(esto\s+)?(en\s+español|con\s+voz|de\s+forma)[^:\n]*[:\n]+)/i, '')
+      .replace(/\b(oscar\s+javier\s+solarte(\s+araujo)?|oscar\s+javier|oscar\s+solarte)\b/gi, params.activeUserName)
+      .replace(/[\u{1F600}-\u{1F64F}\u{1F300}-\u{1F5FF}\u{1F680}-\u{1F6FF}\u{1F700}-\u{1F77F}\u{1F780}-\u{1F7FF}\u{1F800}-\u{1F8FF}\u{1F900}-\u{1F9FF}\u{1FA00}-\u{1FA6F}\u{1FA70}-\u{1FAFF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}\u{2300}-\u{23FF}\u{2B50}\u{200D}\u{FE0F}]/gu, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    finalMessage = this.stripRedundantVocativeIfNeeded(finalMessage, params.activeUserName, params.vocativeIncludeThisTurn);
+
+    if (params.pendingDailyReport) {
+      finalMessage += `\n\nPor cierto, ya realicé la verificación diaria de hoy: ${params.pendingDailyReport.spokenSummary}`;
+    }
+
+    const auditCode = params.auditCodeOverride || `AUD-CAT-${Date.now().toString().slice(-6)}`;
+    if (!params.auditCodeOverride) {
+      this.catorceBrain
+        .recordAudit({
+          user: params.user,
+          subagente: 'CATORCE-CORE',
+          accion: params.wantsPdf ? 'GENERAR_DOCUMENTO_PDF' : 'CONSULTA_OMNISCIENTE_PROLICONTROL',
+          modulo: params.activatedNodes.join(','),
+          tablaDestino: 'ia_brain.conversaciones',
+          registroId: 'LIVE',
+          comandoOriginal: params.userQuery,
+          parametros: { canal: params.canal, activatedNodes: params.activatedNodes, wantsPdf: params.wantsPdf },
+          resultado: { kpis: params.telemetry.kpis },
+          canal: params.canal,
+          background: true,
+        })
+        .catch(() => {});
+    }
+
+    let pdfDocument: any = undefined;
+    if (params.wantsPdf) {
+      params.toolsUsed.push('CATORCE-PDF:generatePdfDocument');
+      const rowsSource =
+        params.customSqlResult.length > 0
+          ? params.customSqlResult.slice(0, 50)
+          : params.activatedNodes.includes('puestos')
+          ? params.telemetry.detalles.puestos
+          : params.activatedNodes.includes('vacaciones')
+          ? params.telemetry.detalles.quienesSiguenVacaciones
+          : params.activatedNodes.includes('clientes')
+          ? params.telemetry.detalles.clientes
+          : params.activatedNodes.includes('accesos')
+          ? params.telemetry.detalles.controlesAcceso
+          : params.telemetry.detalles.minutasRecientes;
+
+      const columns = rowsSource.length > 0 ? Object.keys(rowsSource[0]).slice(0, 6) : ['Concepto', 'Valor'];
+      const rows =
+        rowsSource.length > 0
+          ? rowsSource.map((r: any) => columns.map((col) => String(r[col] ?? '')))
+          : [
+              ['Puestos Activos', String(params.telemetry.kpis.puestosActivos)],
+              ['Empleados Activos', String(params.telemetry.kpis.empleadosActivos)],
+              ['Clientes Activos', String(params.telemetry.kpis.clientesActivos)],
+              ['Contratos Vigentes', String(params.telemetry.kpis.contratosActivos)],
+              ['Controles de Acceso IoT', String(params.telemetry.kpis.controlesAccesoTotal)],
+            ];
+
+      pdfDocument = {
+        filename: `PROLISEG_CATORCE_${Date.now()}.pdf`,
+        title: 'REPORTE OFICIAL — PROLISEG LTDA',
+        subtitle: `Generado autónomamente por CATORCE IA para ${params.userName}`,
+        auditCode,
+        generatedAt: new Date().toLocaleString('es-CO'),
+        summary: finalMessage.replace(/[*#`]/g, ''),
+        columns,
+        rows,
+      };
+    }
+
+    this.catorceBrain.appendConversationTurn(
+      params.user,
+      params.userQuery,
+      finalMessage,
+      params.canal,
+      params.activatedNodes,
+      params.toolsUsed,
+    );
+
+    const tTtsStart = Date.now();
+    const audioDataUrl = await this.generateVoiceIfRequested(finalMessage, params.canal);
+    const ttsMs = Date.now() - tTtsStart;
+    const totalMs = Date.now() - params.startTime;
+    const timings = { ...params.timings, ttsMs, totalMs };
+
+    this.logger.log(
+      `⏱️ [CATORCE TIMING] total=${totalMs}ms (ctx=${timings.contextMs}ms, llm1=${timings.llmPlanMs}ms, sql=${timings.sqlMs}ms, llm2=${timings.llmSynthMs}ms, tts=${ttsMs}ms${timings.toolCalls !== undefined ? `, tools=${timings.toolCalls}` : ''})`,
+    );
+
+    return {
+      ok: true,
+      assistant: 'CATORCE',
+      auditCode,
+      actionExecuted: params.actionExecutedOverride,
+      awaitingFollowUp: params.awaitingFollowUp,
+      sql: params.executedSql || undefined,
+      data:
+        params.extraData && params.extraData.length > 0
+          ? params.extraData
+          : params.customSqlResult.length > 0
+          ? params.customSqlResult
+          : undefined,
+      pdfDocument,
+      telemetryKpis: params.telemetry.kpis,
+      activatedNodes: Array.from(new Set(params.activatedNodes)),
+      toolsUsed: params.toolsUsed,
+      message: finalMessage,
+      audioDataUrl,
+      timings,
+      latencyMs: totalMs,
+    };
+  }
+
+  /**
+   * Ejecuta sintesis con streaming de tokens si hay canal SSE activo, o en una sola llamada en modo normal.
+   */
+  private async synthesizeWithOptionalStream(
+    prompt: string,
+    options: { maxOutputTokens?: number; temperature?: number; timeoutMs?: number },
+    fallbackFn: () => string,
+    emit?: (evt: CatorceStreamEvent) => void,
+  ): Promise<string> {
+    if (!emit) {
+      try {
+        return await this.geminiService.generateStructuredOrNatural(prompt, undefined, options);
+      } catch {
+        return fallbackFn();
+      }
+    }
+
+    let accumulated = '';
+    try {
+      for await (const delta of this.geminiService.generateStream(prompt, undefined, options)) {
+        accumulated += delta;
+        emit({ type: 'delta', text: delta });
+      }
+      const trimmed = accumulated.trim();
+      if (trimmed) return trimmed;
+    } catch {
+      if (accumulated.trim()) return accumulated.trim();
+    }
+    const fallback = fallbackFn();
+    emit({ type: 'delta', text: fallback });
+    return fallback;
+  }
+
+  /**
+   * Construye una seccion de telemetria compacta y filtrada por relevancia para reducir tokens y latencia del LLM.
+   */
+  private buildCompactTelemetryPromptSection(
+    userQuery: string,
+    qNorm: string,
+    activatedNodes: string[],
+    telemetry: any,
+    brainMatches: any[],
+    activeUserName: string,
+  ): string {
+    const k = telemetry?.kpis || {};
+    const d = telemetry?.detalles || {};
+    const tokens = this.catorceBrain
+      .normalizeBrainText(userQuery)
+      .split(' ')
+      .filter((w) => w.length > 2);
+
+    const matchByTokens = <T>(items: T[], textFn: (item: T) => string, fallbackLimit: number, maxMatches = 10): T[] => {
+      if (!Array.isArray(items) || items.length === 0) return [];
+      if (tokens.length > 0) {
+        const matched = items.filter((item) => {
+          const hay = this.catorceBrain.normalizeBrainText(textFn(item));
+          return tokens.some((t) => hay.includes(t));
+        });
+        if (matched.length > 0) return matched.slice(0, maxMatches);
+      }
+      return items.slice(0, fallbackLimit);
+    };
+
+    const lines: string[] = [
+      `- KPIs: ${k.puestosActivos} puestos (${k.subpuestosActivos} subpuestos), ${k.empleadosActivos} empleados (${k.empleadosAsignados} asignados), ${k.clientesActivos} clientes, ${k.contratosActivos} contratos (${k.guardasContratadosTotal} guardas), ${k.dispositivosIotTotal ?? k.controlesAccesoTotal} dispositivos IoT (${k.controlesAccesoTotal} controles de acceso, ${k.camarasTotal ?? 0} cámaras, ${k.dispositivosOnline} operativos/en línea), ${k.vacacionesRegistradas} vacaciones, ${k.reemplazosPendientes || 0} reemplazos pendientes.`,
+    ];
+
+    const wantsPuestos = activatedNodes.includes('puestos') || /\b(puesto|sede|edificio|subpuesto|ciudad)\b/.test(qNorm);
+    if (wantsPuestos) {
+      const puestosSlice = matchByTokens(d.puestos || [], (p: any) => `${p.nombre} ${p.ciudad}`, 12, 15).map((p: any) => ({
+        id: p.id,
+        nombre: p.nombre,
+        ciudad: p.ciudad,
+      }));
+      lines.push(`- Puestos relevantes: ${JSON.stringify(puestosSlice)}`);
+    }
+
+    const wantsClientes = activatedNodes.includes('clientes') || /\b(cliente|contrato|empresa|nit|cotizacion)\b/.test(qNorm);
+    if (wantsClientes) {
+      const clientesSlice = matchByTokens(d.clientes || [], (c: any) => `${c.nombre_empresa} ${c.nit || ''}`, 12, 15).map((c: any) => ({
+        id: c.id,
+        nombre: c.nombre_empresa,
+      }));
+      lines.push(`- Clientes relevantes: ${JSON.stringify(clientesSlice)}`);
+    }
+
+    if (/\b(eps|pension|arl|afp|seguridad social|salud|fondo)\b/.test(qNorm)) {
+      lines.push(
+        `- Seguridad Social: EPS=${JSON.stringify(d.eps || [])}, Fondos=${JSON.stringify(d.fondosPension || [])}, ARL=${JSON.stringify(d.arl || [])}`,
+      );
+    }
+
+    if (activatedNodes.includes('empleados') || /\b(turno|relevo|reemplazo|programacion|horario)\b/.test(qNorm)) {
+      lines.push(
+        `- Turnos recientes: ${JSON.stringify((d.turnosRecientes || []).slice(0, 6).map((t: any) => ({ id: t.id, fecha: t.fecha, horario: `${t.hora_inicio}-${t.hora_fin}`, tipo: t.tipo_turno, puesto: t.puesto?.nombre, guarda: t.empleado?.nombre_completo })))}`,
+      );
+      if ((d.reemplazosRecientes || []).length > 0) {
+        lines.push(`- Reemplazos recientes: ${JSON.stringify((d.reemplazosRecientes || []).slice(0, 5))}`);
+      }
+    }
+
+    if (activatedNodes.includes('vacaciones')) {
+      lines.push(`- Próximos en vacaciones: ${JSON.stringify((d.quienesSiguenVacaciones || []).slice(0, 8))}`);
+    }
+
+    if (activatedNodes.includes('accesos')) {
+      const iotSlice = matchByTokens(d.controlesAcceso || [], (x: any) => `${x.nombre} ${x.marca} ${x.ip || ''}`, 8, 12);
+      lines.push(`- Controles de Acceso IoT: ${JSON.stringify(iotSlice)}`);
+    }
+
+    if (activatedNodes.includes('minutas')) {
+      lines.push(`- Minutas recientes: ${JSON.stringify((d.minutasRecientes || []).slice(0, 5))}`);
+    }
+
+    if (brainMatches.length > 0) {
+      lines.push(
+        `- Segundo Cerebro: ${JSON.stringify(
+          brainMatches.slice(0, 4).map((b: any) => ({
+            titulo: b.titulo,
+            categoria: b.categoria,
+            resumen: b.resumen,
+            extracto: String(b.fragmento || '').slice(0, 650),
+          })),
+        )}`,
+      );
+    }
+
+    if (telemetry?.userContext?.memoriasActivas?.length > 0) {
+      lines.push(
+        `- Memoria Contextual (${activeUserName}): ${JSON.stringify(
+          telemetry.userContext.memoriasActivas.slice(0, 8).map((m: any) => ({
+            clave: m.clave,
+            hecho: m.hecho_recordado,
+            importancia: m.importancia,
+          })),
+        )}`,
+      );
+    }
+
+    return lines.join('\n');
+  }
 
   /**
 
@@ -4621,9 +4924,9 @@ Mensaje del usuario: "${userQuery}"`;
       const snippet = this.extractSpokenSnippet(text);
       if (!snippet) return undefined;
 
-      // En voz_live_api el cliente ya cuenta con streaming PCM en tiempo real:
-      // devolver SOLO cache RAM instantanea (0ms) para no bloquear 1.2s esperando TTS remoto
-      if (canal === 'voz_live_api') {
+      // En voz_live_api y radio_operacion_voz el cliente ya cuenta con streaming PCM en tiempo real:
+      // devolver SOLO cache RAM instantanea (0ms) para no bloquear 1.5s esperando TTS remoto
+      if (canal === 'voz_live_api' || canal === 'radio_operacion_voz') {
         const cached = this.geminiService.getCachedVoiceAudio(snippet, 'Aoede');
         return cached || undefined;
       }
@@ -4934,7 +5237,41 @@ Mensaje del usuario: "${userQuery}"`;
       return { mode: 'teach', rawLesson: strippedOriginal };
     }
 
+    // Corrección implícita conversacional: "no es asi, ...", "te equivocaste, ...", "asi no, ..."
+    if (
+      /^(?:no[,\s]+(?:asi no|no es asi|te equivocaste|lo hiciste mal|estuvo mal)|asi no(?:\s+es|\s+se\s+hace)?[,:\s]+|te\s+equivocaste[,:\s]+|en\s+realidad\s+(?:es|se|tienes\s+que|debes)|debes\s+hacerlo\s+asi[,:\s]+|la\s+forma\s+correcta\s+es[,:\s]+)/i.test(
+        cleaned,
+      ) &&
+      cleaned.length >= 22 &&
+      !userQuery.includes('?')
+    ) {
+      return { mode: 'teach', rawLesson: strippedOriginal };
+    }
+
     return null;
+  }
+
+  private formatLearnedDirectivesForPrompt(directives: {
+    globalRules: string[];
+    playbooks: string[];
+    userPreferences: string[];
+    resolvedPatterns: string[];
+  }): string {
+    const sections: string[] = [];
+    if (directives.globalRules?.length) {
+      sections.push(`- REGLAS DE COMPORTAMIENTO ACTIVAS:\n  * ${directives.globalRules.join('\n  * ')}`);
+    }
+    if (directives.playbooks?.length) {
+      sections.push(`- PLAYBOOKS OPERATIVOS APRENDIDOS (como resolver acciones):\n  * ${directives.playbooks.join('\n  * ')}`);
+    }
+    if (directives.userPreferences?.length) {
+      sections.push(`- PREFERENCIAS DEL USUARIO ACTUAL:\n  * ${directives.userPreferences.join('\n  * ')}`);
+    }
+    if (directives.resolvedPatterns?.length) {
+      sections.push(`- PATRONES RESUELTOS RECIENTES (SQL / herramientas exitosas):\n  * ${directives.resolvedPatterns.join('\n  * ')}`);
+    }
+    if (sections.length === 0) return '';
+    return `[APRENDIZAJE 2.0 SIEMPRE ACTIVO]\n${sections.join('\n')}`;
   }
 
   private async extractStructuredLesson(
