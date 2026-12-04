@@ -150,7 +150,7 @@ export class IaService {
 
     const rawName = String(user?.nombre_completo || user?.nombre || user?.email || '').toLowerCase();
 
-    const isOscar = rawName.includes('oscar') || rawName.includes('solarte') || !user || String(user?.rol || '').toLowerCase() === 'superusuario';
+    const isOscar = rawName.includes('oscar') || rawName.includes('solarte');
 
     const firstName = String(user?.nombre || user?.nombre_completo || '').trim().split(' ')[0] || '';
 
@@ -418,6 +418,19 @@ export class IaService {
         }
 
       }
+
+      // 0️⃣-A2 & 0️⃣-A3: PERFIL OPERATIVO PERSONAL Y RUTINAS AUTOMATIZADAS POR USUARIO
+      const personalFlowResult = await this.handleUserPersonalProfileAndRoutines({
+        userQuery,
+        qNorm,
+        user,
+        activeUserName,
+        includeVocative: vocativeCtrl.includeThisTurn,
+        canal,
+        startTime,
+        emit,
+      });
+      if (personalFlowResult) return personalFlowResult;
 
 
 
@@ -1858,7 +1871,7 @@ ${linesPruebas}
 
       const isIdentityOrProfileQuery =
 
-        /\b(quien soy|quien soy yo|como me llamo|cual es mi nombre|mi nombre|cuantos anos tengo|cuantos anos tengo yo|que edad tengo|cual es mi edad|mi edad|cuando naci|mi fecha de nacimiento|cuando es mi cumpleanos|mi cumpleanos|que cargo tengo|cual es mi rol|mi rol|que rol tengo|cuales son mis datos|mis datos|mi perfil|mi informacion|que hago yo|a que me dedico|que puesto tengo|donde estoy asignado)\b/i.test(qNorm);
+        /\b(quien soy|quien soy yo|como me llamo|cual es mi nombre|mi nombre|cuantos anos tengo|cuantos anos tengo yo|que edad tengo|cual es mi edad|mi edad|cuando naci|mi fecha de nacimiento|cuando es mi cumpleanos|mi cumpleanos|que cargo tengo|cual es mi rol|mi rol|que rol tengo|cuales son mis datos|mis datos|mi perfil|mi informacion|que hago yo|a que me dedico|que sabes de mi|cuales son mis funciones|que puesto tengo|donde estoy asignado)\b/i.test(qNorm);
 
 
 
@@ -2014,17 +2027,23 @@ ${linesPruebas}
 
           } else {
 
-            respText = `Ingeniero ${resolvedName}, en este momento su fecha de nacimiento no se encuentra diligenciada en su ficha de empleado de Prolicontrol. Si me indica su fecha de nacimiento, con gusto la guardo en mi memoria permanente para tenerla presente siempre.`;
+            respText = `${activeUserName}, su fecha de nacimiento aún no aparece registrada en su ficha de personal. Si me la indica, la guardo en su memoria personal para tenerla presente.`;
 
           }
 
         } else if (/\b(quien soy|quien soy yo|como me llamo|cual es mi nombre|mi nombre)\b/i.test(qNorm)) {
 
-          respText = `Usted es ${resolvedName}, autenticado en la plataforma Prolicontrol con el rol de ${resolvedRol}. En nuestras conversaciones me dirijo a usted como ${activeUserName}.`;
+          respText = `Usted es ${resolvedName} (rol ${resolvedRol} en Prolicontrol)${eRow?.rol ? `, con cargo ${eRow.rol}` : ''}. En nuestras conversaciones me dirijo a usted como ${activeUserName}.`;
 
-        } else if (/\b(que cargo tengo|cual es mi rol|mi rol|que rol tengo|que hago yo|a que me dedico)\b/i.test(qNorm)) {
-
-          respText = `Su rol en Prolicontrol es ${resolvedRol}. Cuenta con permisos omniscientes para supervisar y operar la plataforma de PROLISEG LTDA: puestos, minutas, empleados, contratos y controles de acceso.`;
+        } else if (/\b(que cargo tengo|cual es mi rol|mi rol|que rol tengo|que hago yo|a que me dedico|que sabes de mi|cuales son mis funciones)\b/i.test(qNorm)) {
+          const userDirs = await this.catorceBrain.getActiveLearnedDirectives(user);
+          const ctxNotes = (userDirs.userOperationalContext || []).slice(0, 4);
+          const routinesNotes = (userDirs.userRoutines || []).map((r) => `"${r.trigger}" (${r.description})`);
+          const baseCargo = eRow?.rol ? `${eRow.rol} (rol de acceso: ${resolvedRol})` : resolvedRol;
+          respText =
+            `${activeUserName}, en el sistema figura como **${resolvedName}** con perfil **${baseCargo}**.` +
+            (ctxNotes.length > 0 ? `\n\nLo que tengo registrado sobre sus funciones y gestión habitual:\n* ${ctxNotes.join('\n* ')}` : '') +
+            (routinesNotes.length > 0 ? `\n\nSus rutinas automatizadas activas:\n* ${routinesNotes.join('\n* ')}` : '');
 
         } else {
 
@@ -2824,7 +2843,7 @@ ${devRes.offline > 0
 
           (h: any) =>
 
-            `${h.role === 'user' ? 'INGENIERO' : 'CATORCE'}: ${String(h.text || '')
+            `${h.role === 'user' ? `USUARIO (${activeUserName})` : 'CATORCE'}: ${String(h.text || '')
 
               .replace(/<[^>]+>/g, '')
 
@@ -2897,18 +2916,19 @@ ${devRes.offline > 0
         };
 
         const vocativeInstruction = vocativeCtrl.includeThisTurn
-          ? `Puedes mencionar respetuosamente "${activeUserName}" una sola vez con trato formal de usted (sin usar "jefe").`
-          : `Mantén trato formal de usted y máximo respeto, pero NO menciones "${activeUserName}" ni "Ing. Solarte" ni "Ingeniero" en este mensaje.`;
+          ? `Puedes mencionar respetuosamente "${activeUserName}" una sola vez con trato natural de usted (sin usar "jefe").`
+          : `Mantén trato natural y cercano de usted hacia ${activeUserName}, pero NO repitas su nombre ni títulos en este mensaje.`;
 
         const nativeSystemInstruction = [
-          `Eres CATORCE, la Inteligencia Artificial Central de PROLISEG LTDA en Prolicontrol.`,
-          `Hoy es ${new Date().toISOString().slice(0, 10)}. Usuario actual: "${activeUserName}" (Rol: ${user?.rol || 'superusuario'}, ID: ${user?.id || 1}).`,
+          `Eres CATORCE, la inteligencia artificial operativa de PROLISEG LTDA en Prolicontrol.`,
+          `Hoy es ${new Date().toISOString().slice(0, 10)}. Usuario actual: "${activeUserName}" (Nombre: ${user?.nombre_completo || user?.nombre || activeUserName}, Rol: ${user?.rol || 'operador'}, ID: ${user?.id || 1}).`,
           `REGLAS: 1) ${vocativeInstruction}`,
-          `2) NUNCA uses emojis. Responde directo al dato (1 a 3 oraciones claras y naturales), sin presentarte ni decir "Soy CATORCE", salvo si te preguntan quién eres.`,
-          `3) PROHIBIDO mencionar términos técnicos internos como "PostgreSQL", "SQL", "Supabase", "RPC", "tool" o "(14)". Di únicamente "en la consulta", "en el sistema" o "en Prolicontrol".`,
-          `4) CERO ALUCINACIONES: si un dato exacto (IP, cédula, teléfono, detalle, listado) no está en la telemetría adjunta, llama a "ejecutar_sql_consulta" con el catálogo.`,
-          `5) NUNCA ejecutes DELETE/DROP/TRUNCATE ni crees usuarios/credenciales ni modifiques roles/permisos/bóveda. Para programar turnos/reemplazos sin confirmación previa, presenta la propuesta y pregunta "¿Me confirma si procedo con el registro oficial en Prolicontrol?".`,
-          `6) Tienes herramientas nativas para TODOS los módulos de Prolicontrol y tolerancia automática a errores de ortografía o contexto de sesión ("esa puerta", "ahí").`,
+          `2) TONO HUMANO Y ÁGIL: Habla como un colega experto de centro de operaciones, fluido, claro y resolutivo (1 a 3 oraciones). NUNCA uses emojis ni muletillas robóticas ("he procedido a", "recibo su mensaje", "como inteligencia artificial", "Soy CATORCE").`,
+          `3) ADAPTABILIDAD POR USUARIO: Ten en cuenta el perfil, responsabilidades reales y módulos habituales de ESTE usuario específico (no asumas que todos tienen el mismo cargo ni llames "Ingeniero" a quien no lo tenga como trato).`,
+          `4) PROHIBIDO mencionar términos técnicos internos como "PostgreSQL", "SQL", "Supabase", "RPC", "tool" o "(14)". Di "en la consulta", "en el sistema" o "en Prolicontrol".`,
+          `5) CERO ALUCINACIONES: si un dato exacto no está en la telemetría adjunta, llama a "ejecutar_sql_consulta" con el catálogo.`,
+          `6) NUNCA ejecutes DELETE/DROP/TRUNCATE ni crees usuarios/credenciales ni modifiques roles/permisos/bóveda. Para programar turnos/reemplazos sin confirmación previa, presenta la propuesta y pregunta "¿Me confirma si procedo con el registro oficial en Prolicontrol?".`,
+          `7) Tienes herramientas nativas para TODOS los módulos de Prolicontrol y tolerancia automática a errores de ortografía o contexto de sesión ("esa puerta", "ahí").`,
           directivesSection,
         ]
           .filter(Boolean)
@@ -4114,7 +4134,7 @@ Mensaje del usuario: "${userQuery}"`;
     customSqlResult: any[],
   ): string {
     const qNorm = (query || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-    const userLabel = userName || 'Ingeniero';
+    const userLabel = userName || 'Compañero';
     const k = telemetry?.kpis || {};
 
     // 1. Mensajes sobre permisos, salidas, cena o asuntos cotidianos del turno
@@ -4153,7 +4173,7 @@ Mensaje del usuario: "${userQuery}"`;
     }
 
     // 5. Respuesta concisa por defecto (maximo 2 oraciones)
-    return `${userLabel}, recibo su mensaje en el Segundo Cerebro de Prolicontrol. Por favor indiqueme el puesto, empleado o gestion operativa que desea consultar o registrar.`;
+    return `${userLabel}, indíqueme el puesto, colaborador o gestión operativa que desea consultar o resolver.`;
   }
 
 
@@ -5248,6 +5268,8 @@ Mensaje del usuario: "${userQuery}"`;
     globalRules: string[];
     playbooks: string[];
     userPreferences: string[];
+    userOperationalContext?: string[];
+    userRoutines?: Array<{ trigger: string; description: string; steps: string[] }>;
     resolvedPatterns: string[];
   }): string {
     const sections: string[] = [];
@@ -5257,8 +5279,18 @@ Mensaje del usuario: "${userQuery}"`;
     if (directives.playbooks?.length) {
       sections.push(`- PLAYBOOKS OPERATIVOS APRENDIDOS (como resolver acciones):\n  * ${directives.playbooks.join('\n  * ')}`);
     }
+    if (directives.userOperationalContext?.length) {
+      sections.push(`- PERFIL, FUNCIONES Y HÁBITOS DE ESTE USUARIO:\n  * ${directives.userOperationalContext.join('\n  * ')}`);
+    }
     if (directives.userPreferences?.length) {
       sections.push(`- PREFERENCIAS DEL USUARIO ACTUAL:\n  * ${directives.userPreferences.join('\n  * ')}`);
+    }
+    if (directives.userRoutines?.length) {
+      sections.push(
+        `- RUTINAS AUTOMATIZADAS DE ESTE USUARIO:\n  * ${directives.userRoutines
+          .map((r) => `"${r.trigger}": ${r.description}`)
+          .join('\n  * ')}`,
+      );
     }
     if (directives.resolvedPatterns?.length) {
       sections.push(`- PATRONES RESUELTOS RECIENTES (SQL / herramientas exitosas):\n  * ${directives.resolvedPatterns.join('\n  * ')}`);
@@ -5739,8 +5771,8 @@ Devuelve UN SOLO JSON valido con esta estructura exacta (sin markdown ni emojis)
         );
         const candidate = explicitMatch
           ? explicitMatch[1]
-              .replace(/\b(?:que|donde|porque|novedad|minuta)\b.*$/i, '')
-              .trim()
+            .replace(/\b(?:que|donde|porque|novedad|minuta)\b.*$/i, '')
+            .trim()
           : isContinuation && !existingDraft.puestoNombre
             ? userQuery.split(/[:,]/)[0].trim()
             : '';
@@ -5887,6 +5919,240 @@ Devuelve UN SOLO JSON valido con esta estructura exacta (sin markdown ni emojis)
       audioUrl,
       latencyMs: Date.now() - startTime,
     };
+  }
+
+  /**
+   * Gestiona por cada usuario:
+   * 1) Aprendizaje de sus funciones reales en la empresa (aparte de su rol de acceso).
+   * 2) Creación, listado y ejecución rápida en paralelo de rutinas/tareas automatizadas personales.
+   */
+  private async handleUserPersonalProfileAndRoutines(params: {
+    userQuery: string;
+    qNorm: string;
+    user: any;
+    activeUserName: string;
+    includeVocative: boolean;
+    canal: string;
+    startTime: number;
+    emit?: (evt: CatorceStreamEvent) => void;
+  }): Promise<any | null> {
+    const { userQuery, qNorm, user, activeUserName, includeVocative, canal, startTime, emit } = params;
+    const prefix = includeVocative ? `${activeUserName}, ` : '';
+    const cap = (s: string) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : s);
+
+    // 1. Aprender responsabilidades o funciones reales del usuario ("yo me encargo de nómina y contratos", "mi función es supervisar...")
+    const roleLearnMatch = userQuery.match(
+      /\b(?:recuerda que\s+|ten en cuenta que\s+)?(?:yo me encargo de|yo llevo|yo manejo|yo gestiono|yo superviso|mi funcion es|mis funciones son|soy el encargado de|soy la encargada de|estoy a cargo de|mi area es)\s+(.{4,220})$/i,
+    );
+    if (roleLearnMatch && !userQuery.includes('?')) {
+      const respArea = roleLearnMatch[1].replace(/[.]+$/, '').trim();
+      await this.catorceBrain.saveUserOperationalRole(user, respArea);
+      const msg = cap(
+        `${prefix}perfecto, ya dejé registrado en su perfil personal que usted está a cargo de **${respArea}**. Priorizaré esa información y sus módulos habituales cuando trabajemos juntos.`,
+      );
+      emit?.({ type: 'delta', text: msg });
+      const audioUrl = await this.generateVoiceIfRequested(msg, canal);
+      this.catorceBrain.appendConversationTurn(
+        user,
+        userQuery,
+        msg,
+        canal,
+        ['core', 'brain'],
+        ['CATORCE-USER:learnUserRole'],
+      );
+      return {
+        ok: true,
+        assistant: 'CATORCE',
+        actionExecuted: 'MEMORIA_FUNCION_USUARIO_ACTUALIZADA',
+        activatedNodes: ['core', 'brain'],
+        toolsUsed: ['CATORCE-USER:learnUserRole'],
+        message: msg,
+        audioUrl,
+        latencyMs: Date.now() - startTime,
+      };
+    }
+
+    // 2. Crear rutina o automatización personal ("crea mi rutina cierre diario: minutas de hoy y camaras desconectadas", "cuando te diga inicio de turno dame...")
+    const routineCreateMatch =
+      userQuery.match(
+        /\b(?:crea|crear|guarda|guardar|configura|configurar|automatiza|automatizar|aprende)\s+(?:mi\s+|una\s+|la\s+)?(?:rutina|automatizacion|tarea automatica|atalho|comando)\s+["'«]?([^:"'»\n]{2,45})["'»]?\s*(?::|para que|que haga|con)\s*(.{5,260})$/i,
+      ) ||
+      userQuery.match(
+        /\bcuando\s+(?:yo\s+)?te\s+diga\s+["'«]?([^:"'»,.\n]{2,45})["'»]?\s*[,:]?\s*(?:haz|ejecuta|dame|muestrame|revisa|consulta)\s+(.{5,260})$/i,
+      );
+
+    if (routineCreateMatch) {
+      const triggerRaw = routineCreateMatch[1].trim();
+      const descRaw = routineCreateMatch[2].trim();
+      const descNorm = this.catorceBrain.normalizeBrainText(descRaw);
+      const steps: string[] = [];
+      if (/\b(minuta|minutas|novedad|novedades)\b/.test(descNorm)) steps.push('minutas_hoy');
+      if (/\b(camara|camaras|desconectad|offline|iot|dispositivo)\b/.test(descNorm)) steps.push('camaras_desconectadas');
+      if (/\b(vencid|documento|documentos|curso|eps|arl|seguridad social)\b/.test(descNorm)) steps.push('documentos_vencidos');
+      if (/\b(puerta|puertas|acceso|accesos)\b/.test(descNorm)) steps.push('puertas_acceso');
+      if (/\b(puesto|puestos|empleado|empleados|resumen|estado general|cobertura)\b/.test(descNorm) || steps.length === 0) {
+        steps.push('resumen_operativo');
+      }
+
+      const saved = await this.catorceBrain.saveUserAutomatedRoutine(user, {
+        trigger: triggerRaw,
+        description: descRaw,
+        steps,
+      });
+      const msg = cap(
+        `${prefix}listo, dejé automatizada su rutina personal **"${saved.trigger}"** (${descRaw}). Cuando me diga *"${saved.trigger}"* o *"ejecuta ${saved.trigger}"*, correré todo de una sola vez.`,
+      );
+      emit?.({ type: 'delta', text: msg });
+      const audioUrl = await this.generateVoiceIfRequested(msg, canal);
+      this.catorceBrain.appendConversationTurn(
+        user,
+        userQuery,
+        msg,
+        canal,
+        ['core', 'brain'],
+        ['CATORCE-AUTO:saveUserRoutine'],
+      );
+      return {
+        ok: true,
+        assistant: 'CATORCE',
+        actionExecuted: 'RUTINA_USUARIO_GUARDADA',
+        activatedNodes: ['core', 'brain'],
+        toolsUsed: ['CATORCE-AUTO:saveUserRoutine'],
+        message: msg,
+        audioUrl,
+        latencyMs: Date.now() - startTime,
+      };
+    }
+
+    // 3. Consultar listado de rutinas personales
+    if (/\b(mis rutinas|que rutinas tengo|cuales son mis rutinas|mis automatizaciones|listar mis rutinas)\b/i.test(qNorm)) {
+      const dirs = await this.catorceBrain.getActiveLearnedDirectives(user);
+      const routines = dirs.userRoutines || [];
+      const msg =
+        routines.length > 0
+          ? cap(
+              `${prefix}tiene ${routines.length} rutina(s) automatizada(s) activa(s):\n\n` +
+                routines.map((r, i) => `${i + 1}. **"${r.trigger}"** → ${r.description}`).join('\n'),
+            )
+          : cap(
+              `${prefix}aún no tiene rutinas personales configuradas. Puede crear una diciéndome por ejemplo: *"crea mi rutina inicio de turno: minutas de hoy y cámaras desconectadas"*.`,
+            );
+      emit?.({ type: 'delta', text: msg });
+      const audioUrl = await this.generateVoiceIfRequested(msg, canal);
+      this.catorceBrain.appendConversationTurn(user, userQuery, msg, canal, ['core', 'brain'], ['CATORCE-AUTO:listUserRoutines']);
+      return {
+        ok: true,
+        assistant: 'CATORCE',
+        actionExecuted: 'LISTAR_RUTINAS_USUARIO',
+        message: msg,
+        audioUrl,
+        latencyMs: Date.now() - startTime,
+      };
+    }
+
+    // 4. Disparar rutina automatizada si el mensaje coincide con un trigger guardado por este usuario
+    if (Number(user?.id) && qNorm.split(/\s+/).length <= 8) {
+      const dirs = await this.catorceBrain.getActiveLearnedDirectives(user);
+      const routines = dirs.userRoutines || [];
+      if (routines.length > 0) {
+        const strippedCmd = qNorm
+          .replace(/^(?:catorce|14)?\s*(?:por favor\s+)?(?:ejecuta|ejecutar|corre|correr|inicia|iniciar|haz|hacer|activa|activar|lanza|mi rutina|rutina)?\s*/i, '')
+          .replace(/\s*(?:por favor|ahora|ya)$/, '')
+          .trim();
+        const matchedRoutine = routines.find((r) => {
+          const tNorm = this.catorceBrain.normalizeBrainText(r.trigger);
+          return tNorm.length >= 3 && (strippedCmd === tNorm || qNorm === tNorm);
+        });
+
+        if (matchedRoutine) {
+          const blocks: string[] = [];
+          const nodesUsed = new Set<string>(['core']);
+          const stepsSet = new Set(matchedRoutine.steps || ['resumen_operativo']);
+
+          const [telemetry, minutasHoy, camarasOff, docsVencidos, puertas] = await Promise.all([
+            stepsSet.has('resumen_operativo') ? this.catorceBrain.getRealtimeBrainTelemetry(user) : Promise.resolve(null),
+            stepsSet.has('minutas_hoy') ? this.catorceBrain.toolGenerarInformeNovedadesHoy(undefined, user) : Promise.resolve(null),
+            stepsSet.has('camaras_desconectadas') ? this.catorceBrain.toolConsultarCamarasDesconectadas('') : Promise.resolve(null),
+            stepsSet.has('documentos_vencidos') ? this.catorceBrain.toolConsultarDocumentosVencidos('') : Promise.resolve(null),
+            stepsSet.has('puertas_acceso') ? this.catorceBrain.toolListarPuertasYDispositivos() : Promise.resolve(null),
+          ]);
+
+          if (telemetry?.kpis) {
+            nodesUsed.add('puestos');
+            nodesUsed.add('empleados');
+            const k = telemetry.kpis;
+            blocks.push(
+              `* **Operación activa:** ${k.puestosActivos || 0} puestos y ${k.empleadosActivos || 0} colaboradores activos (${k.empleadosAsignados || 0} asignados).`,
+            );
+          }
+          if (Array.isArray(minutasHoy)) {
+            nodesUsed.add('minutas');
+            const topMin = minutasHoy
+              .slice(0, 3)
+              .map((m: any) => `${m.puesto?.nombre || 'Puesto'}: ${(m.detalle_novedad || '').slice(0, 70)}`)
+              .join(' | ');
+            blocks.push(
+              minutasHoy.length > 0
+                ? `* **Minutas de hoy (${minutasHoy.length}):** ${topMin}`
+                : `* **Minutas de hoy:** sin novedades registradas hasta el momento.`,
+            );
+          }
+          if (Array.isArray(camarasOff)) {
+            nodesUsed.add('accesos');
+            blocks.push(
+              camarasOff.length > 0
+                ? `* **Equipos / cámaras sin enlace (${camarasOff.length}):** ${camarasOff
+                    .slice(0, 4)
+                    .map((c: any) => c.nombre_identificador || c.nombre || c.ip_direccion)
+                    .join(', ')}`
+                : `* **Equipos / cámaras:** todos en línea.`,
+            );
+          }
+          if (Array.isArray(docsVencidos)) {
+            nodesUsed.add('empleados');
+            blocks.push(
+              docsVencidos.length > 0
+                ? `* **Alertas documentales / cursos (${docsVencidos.length}):** ${docsVencidos
+                    .slice(0, 4)
+                    .map((d: any) => d.nombre_completo || d.empleado || 'Colaborador')
+                    .join(', ')}`
+                : `* **Documentación de personal:** al día.`,
+            );
+          }
+          if (Array.isArray(puertas)) {
+            nodesUsed.add('accesos');
+            blocks.push(`* **Controles de acceso registrados:** ${puertas.length} dispositivo(s) listos.`);
+          }
+
+          const msg = cap(
+            `${prefix}aquí tiene el resultado de su rutina **"${matchedRoutine.trigger}"**:\n\n${blocks.join('\n')}`,
+          );
+          emit?.({ type: 'delta', text: msg });
+          const voiceShort = cap(`${prefix}rutina ${matchedRoutine.trigger} completada.`);
+          const audioUrl = await this.generateVoiceIfRequested(voiceShort, canal);
+          this.catorceBrain.appendConversationTurn(
+            user,
+            userQuery,
+            msg,
+            canal,
+            Array.from(nodesUsed),
+            ['CATORCE-AUTO:runUserRoutine'],
+          );
+          return {
+            ok: true,
+            assistant: 'CATORCE',
+            actionExecuted: 'EJECUTAR_RUTINA_USUARIO',
+            activatedNodes: Array.from(nodesUsed),
+            toolsUsed: ['CATORCE-AUTO:runUserRoutine'],
+            message: msg,
+            audioUrl,
+            latencyMs: Date.now() - startTime,
+          };
+        }
+      }
+    }
+
+    return null;
   }
 
 }

@@ -33,7 +33,24 @@ export class CatorceBrainService {
   private inMemoryWorkingMemory = new Map<number, any>();
   private workingMemoryHydratedUsers = new Set<number>();
   private sessionEntityContextMap = new Map<number, SessionEntityContext>();
-  private activeDirectivesCache = new Map<number, { data: { globalRules: string[]; playbooks: string[]; userPreferences: string[]; resolvedPatterns: string[] }; expiresAt: number }>();
+  private activeDirectivesCache = new Map<
+    number,
+    {
+      data: {
+        globalRules: string[];
+        playbooks: string[];
+        userPreferences: string[];
+        userOperationalContext: string[];
+        userRoutines: Array<{ trigger: string; description: string; steps: string[] }>;
+        resolvedPatterns: string[];
+      };
+      expiresAt: number;
+    }
+  >();
+  private userHabitStatsMap = new Map<
+    number,
+    { nodes: Record<string, number>; puestos: Record<string, number>; turnsSincePersist: number }
+  >();
   private learnedPatternsCache = new Set<string>();
   private telemetryCache: { data: any; expiresAt: number } | null = null;
   private telemetryInFlight: Promise<any> | null = null;
@@ -1617,6 +1634,104 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
         ('SES_${key}', ${userId || 'NULL'}, '${safeName}', '${safeRole}', '${canal}', '${safeMsg}', '${safeReply}', '${nodesJson}'::jsonb, '${toolsJson}'::jsonb)
     `;
     this.runSql(sql).catch(() => { });
+    this.trackUserOperationalHabits(user, nodes).catch(() => { });
+  }
+
+  /**
+   * Aprende automáticamente en segundo plano qué módulos y puestos opera con frecuencia cada usuario (sin bloquear el turno).
+   */
+  private async trackUserOperationalHabits(user: any, nodes: string[] = []): Promise<void> {
+    const uid = Number(user?.id) || 0;
+    if (!uid) return;
+
+    const trackedNodes = (nodes || []).filter((n) => n && n !== 'core' && n !== 'brain');
+    const sessionCtx = this.getSessionEntityContext(user);
+    const recentPuesto = sessionCtx?.lastPuesto?.nombre || '';
+
+    if (trackedNodes.length === 0 && !recentPuesto) return;
+
+    const entry = this.userHabitStatsMap.get(uid) || { nodes: {}, puestos: {}, turnsSincePersist: 0 };
+    for (const n of trackedNodes) {
+      entry.nodes[n] = (entry.nodes[n] || 0) + 1;
+    }
+    if (recentPuesto) {
+      entry.puestos[recentPuesto] = (entry.puestos[recentPuesto] || 0) + 1;
+    }
+    entry.turnsSincePersist += 1;
+    this.userHabitStatsMap.set(uid, entry);
+
+    if (entry.turnsSincePersist < 3) return;
+    entry.turnsSincePersist = 0;
+
+    const topNodes = Object.entries(entry.nodes)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 3)
+      .map(([k]) => k);
+    const topPuestos = Object.entries(entry.puestos)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 3)
+      .map(([k]) => k);
+
+    const parts: string[] = [];
+    if (topNodes.length > 0) parts.push(`Áreas frecuentes de gestión: ${topNodes.join(', ')}`);
+    if (topPuestos.length > 0) parts.push(`Puestos frecuentes: ${topPuestos.join(', ')}`);
+    if (parts.length === 0) return;
+
+    await this.runSql(
+      `UPDATE ia_brain.memoria_usuarios SET activo = false, updated_at = NOW() WHERE usuario_id = ${uid} AND clave = 'habitos_operativos' AND activo = true`,
+    ).catch(() => {});
+    await this.saveUserMemory(user, parts.join(' | '), 'habitos_operativos', 8, 'perfil_operativo');
+    this.activeDirectivesCache.delete(uid);
+  }
+
+  /**
+   * Registra las responsabilidades o funciones reales de un usuario específico (más allá de su rol de sistema).
+   */
+  public async saveUserOperationalRole(user: any, responsibilityText: string): Promise<void> {
+    const uid = Number(user?.id) || 0;
+    const clean = (responsibilityText || '').trim().slice(0, 300);
+    if (!clean) return;
+    if (uid) {
+      await this.runSql(
+        `UPDATE ia_brain.memoria_usuarios SET activo = false, updated_at = NOW() WHERE usuario_id = ${uid} AND clave = 'funcion_operativa' AND activo = true`,
+      ).catch(() => {});
+    }
+    await this.saveUserMemory(
+      user,
+      `Funciones y responsabilidades del usuario: ${clean}`,
+      'funcion_operativa',
+      10,
+      'perfil_operativo',
+    );
+    if (uid) this.activeDirectivesCache.delete(uid);
+  }
+
+  /**
+   * Guarda una rutina o tarea automatizada personal para el usuario actual.
+   */
+  public async saveUserAutomatedRoutine(
+    user: any,
+    params: { trigger: string; description: string; steps: string[] },
+  ): Promise<{ slug: string; trigger: string; steps: string[] }> {
+    const uid = Number(user?.id) || 0;
+    const triggerClean = (params.trigger || '').trim().slice(0, 80);
+    const slug =
+      'rutina_' +
+      (this.normalizeBrainText(triggerClean).replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 50) ||
+        'personal');
+    if (uid) {
+      await this.runSql(
+        `UPDATE ia_brain.memoria_usuarios SET activo = false, updated_at = NOW() WHERE usuario_id = ${uid} AND clave = '${slug}' AND activo = true`,
+      ).catch(() => {});
+    }
+    const serialized = JSON.stringify({
+      trigger: triggerClean,
+      description: (params.description || '').trim().slice(0, 400),
+      steps: params.steps || [],
+    });
+    await this.saveUserMemory(user, serialized, slug, 10, 'rutina_automatizada');
+    if (uid) this.activeDirectivesCache.delete(uid);
+    return { slug, trigger: triggerClean, steps: params.steps || [] };
   }
 
   public async getRecentConversationHistory(user: any): Promise<{ role: string; text: string }[]> {
@@ -1807,7 +1922,7 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
     const userRole = String(user?.rol || user?.role || '').toLowerCase();
     const isSuperuser = userRole === 'superusuario';
     const rawName = String(user?.nombre_completo || user?.nombre || user?.email || '').toLowerCase();
-    const isOscar = rawName.includes('oscar') || rawName.includes('solarte') || !user || isSuperuser;
+    const isOscar = rawName.includes('oscar') || rawName.includes('solarte');
     const userGreeting = isOscar ? 'Ingeniero' : (String(user?.nombre || user?.nombre_completo || '').trim().split(' ')[0] || 'Compañero');
 
     // 🛡️ REGLA DE ORO 1: NINGÚN DELETE/DROP/TRUNCATE (Protección inmutable de base de datos)
@@ -3046,6 +3161,8 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
     globalRules: string[];
     playbooks: string[];
     userPreferences: string[];
+    userOperationalContext: string[];
+    userRoutines: Array<{ trigger: string; description: string; steps: string[] }>;
     resolvedPatterns: string[];
   }> {
     const uid = Number(user?.id) || 0;
@@ -3055,15 +3172,26 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
       return cached.data;
     }
 
-    const [docRows, memRows] = await Promise.all([
+    const admin = this.supabase.getSupabaseAdminClient();
+    const [docRows, memRows, empDataRes] = await Promise.all([
       this.runSql<any>(
         `SELECT titulo, categoria, Left(contenido, 320) AS contenido FROM ia_brain.conocimiento_corporativo WHERE activo = true AND categoria IN ('Reglas de Comportamiento', 'Procedimientos Operativos', 'Patrones Resueltos') ORDER BY updated_at DESC LIMIT 20`,
       ).catch(() => []),
       uid
         ? this.runSql<any>(
-          `SELECT tipo_memoria, clave, hecho_recordado FROM ia_brain.memoria_usuarios WHERE usuario_id = ${uid} AND activo = true AND clave <> 'trato_preferido' ORDER BY importancia DESC, created_at DESC LIMIT 12`,
+          `SELECT tipo_memoria, clave, hecho_recordado FROM ia_brain.memoria_usuarios WHERE usuario_id = ${uid} AND activo = true AND clave <> 'trato_preferido' ORDER BY importancia DESC, created_at DESC LIMIT 20`,
         ).catch(() => [])
         : Promise.resolve([]),
+      uid
+        ? Promise.resolve(
+            admin
+              .from('empleados')
+              .select('nombre_completo, rol, ciudad')
+              .eq('usuario_id', uid)
+              .eq('activo', true)
+              .limit(1),
+          ).catch(() => ({ data: [] }))
+        : Promise.resolve({ data: [] }),
     ]);
 
     const globalRules: string[] = [];
@@ -3076,16 +3204,55 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
       else if (d.categoria === 'Patrones Resueltos') resolvedPatterns.push(item);
     }
 
-    const userPreferences = (memRows || [])
-      .filter((m: any) => m.tipo_memoria === 'preferencia_usuario' || m.tipo_memoria === 'regla_comportamiento')
-      .map((m: any) => String(m.hecho_recordado || '').trim())
-      .filter(Boolean)
-      .slice(0, 6);
+    const userPreferences: string[] = [];
+    const userOperationalContext: string[] = [];
+    const userRoutines: Array<{ trigger: string; description: string; steps: string[] }> = [];
+
+    const empRow = (empDataRes as any)?.data?.[0];
+    if (empRow?.rol || empRow?.ciudad) {
+      userOperationalContext.push(
+        `Ficha laboral registrada: Cargo ${empRow.rol || 'Operativo'}${empRow.ciudad ? `, sede/ciudad ${empRow.ciudad}` : ''}`,
+      );
+    }
+
+    const memStats = uid ? this.userHabitStatsMap.get(uid) : undefined;
+    if (memStats) {
+      const topN = Object.entries(memStats.nodes).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k]) => k);
+      const topP = Object.entries(memStats.puestos).sort((a, b) => b[1] - a[1]).slice(0, 2).map(([k]) => k);
+      if (topN.length > 0 || topP.length > 0) {
+        userOperationalContext.push(
+          `Actividad reciente en sesión: ${[topN.length ? `módulos ${topN.join(', ')}` : '', topP.length ? `puestos ${topP.join(', ')}` : ''].filter(Boolean).join(' · ')}`,
+        );
+      }
+    }
+
+    for (const m of memRows || []) {
+      const txt = String(m.hecho_recordado || '').trim();
+      if (!txt) continue;
+      if (m.tipo_memoria === 'rutina_automatizada') {
+        try {
+          const parsed = JSON.parse(txt);
+          if (parsed?.trigger) {
+            userRoutines.push({
+              trigger: String(parsed.trigger),
+              description: String(parsed.description || ''),
+              steps: Array.isArray(parsed.steps) ? parsed.steps : [],
+            });
+          }
+        } catch {}
+      } else if (m.tipo_memoria === 'perfil_operativo' || m.tipo_memoria === 'dato_operativo') {
+        userOperationalContext.push(txt);
+      } else if (m.tipo_memoria === 'preferencia_usuario' || m.tipo_memoria === 'regla_comportamiento') {
+        userPreferences.push(txt);
+      }
+    }
 
     const result = {
       globalRules: globalRules.slice(0, 8),
       playbooks: playbooks.slice(0, 8),
-      userPreferences,
+      userPreferences: userPreferences.slice(0, 6),
+      userOperationalContext: Array.from(new Set(userOperationalContext)).slice(0, 6),
+      userRoutines: userRoutines.slice(0, 10),
       resolvedPatterns: resolvedPatterns.slice(0, 5),
     };
     this.activeDirectivesCache.set(uid, { data: result, expiresAt: now + 60_000 });
