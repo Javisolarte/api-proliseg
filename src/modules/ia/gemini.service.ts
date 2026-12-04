@@ -20,8 +20,18 @@ export class GeminiService {
     process.env.GEMINI_API_KEY_4 || '';
   private readonly MAX_REQUESTS_PER_KEY = 2500;
   private readonly RESET_INTERVAL_MS = 24 * 60 * 60 * 1000;
-  private readonly audioVoiceCache = new Map<string, string>(); // 24 horas
+  private readonly audioVoiceCache = new Map<string, string>(); // LRU acotado para no inflar RAM del VPS
+  private readonly MAX_VOICE_CACHE_ITEMS = 45;
+  private readonly MAX_VOICE_CACHE_CHARS = 550;
+  private readonly LOCAL_COOLDOWN_MS = 120_000;
+  private readonly MAX_LOCAL_LLM_CONCURRENCY = Math.max(
+    1,
+    Number(process.env.LOCAL_LLM_MAX_CONCURRENCY || 2),
+  );
   private readonly modelCooldownUntil = new Map<string, number>(); // Circuit breaker 3 min por modelo 503/404/timeout
+  private localVoiceCooldownUntil = 0;
+  private localLlmCooldownUntil = 0;
+  private activeLocalLlmCalls = 0;
 
   constructor() {
     this.initializeApiKeys();
@@ -77,6 +87,64 @@ export class GeminiService {
       .slice(0, 1500);
   }
 
+  private getLocalGatewayHeaders(): Record<string, string> {
+    const gatewayKey = (process.env.LOCAL_AI_GATEWAY_KEY || '').trim();
+    return gatewayKey
+      ? { 'Content-Type': 'application/json', 'X-Proliseg-Key': gatewayKey }
+      : { 'Content-Type': 'application/json' };
+  }
+
+  private getVoiceEngineUrl(): string | null {
+    const configured = (process.env.VOICE_ENGINE_URL || '').trim().replace(/\/+$/, '');
+    if (configured) {
+      return /^(off|disabled|none)$/i.test(configured) ? null : configured;
+    }
+    const allowLocalhost =
+      process.env.ALLOW_LOCALHOST_VOICE === 'true' || process.env.NODE_ENV !== 'production';
+    return allowLocalhost ? 'http://127.0.0.1:8100' : null;
+  }
+
+  private getLocalLlmConfig() {
+    const rawUrl = (process.env.LOCAL_LLM_URL || '').trim().replace(/\/+$/, '');
+    const url =
+      !rawUrl && process.env.LOCAL_LLM_ENABLED === 'true'
+        ? 'http://127.0.0.1:11434'
+        : rawUrl && !/^(off|disabled|none)$/i.test(rawUrl)
+          ? rawUrl
+          : '';
+    const model = (process.env.LOCAL_LLM_MODEL || 'qwen2.5:3b').trim();
+    const embedModel = (process.env.LOCAL_EMBED_MODEL || 'nomic-embed-text').trim();
+    const rawMode = (process.env.LOCAL_LLM_MODE || 'fallback').trim().toLowerCase();
+    const mode: 'fallback' | 'offload_light' =
+      rawMode === 'offload_light' ? 'offload_light' : 'fallback';
+    const available =
+      Boolean(url) &&
+      Date.now() >= this.localLlmCooldownUntil &&
+      this.activeLocalLlmCalls < this.MAX_LOCAL_LLM_CONCURRENCY;
+    return { url, model, embedModel, mode, available };
+  }
+
+  private tripLocalCooldown(kind: 'voice' | 'llm', reason: string): void {
+    const until = Date.now() + this.LOCAL_COOLDOWN_MS;
+    if (kind === 'voice') {
+      this.localVoiceCooldownUntil = until;
+      this.logger.warn(`⚠️ [Voice Engine] Circuit breaker 120s activado (${reason})`);
+      return;
+    }
+    this.localLlmCooldownUntil = until;
+    this.logger.warn(`⚠️ [Local LLM] Circuit breaker 120s activado (${reason})`);
+  }
+
+  private rememberVoiceAudio(cacheKey: string, cleanSpeech: string, audioDataUrl: string): void {
+    if (cleanSpeech.length > this.MAX_VOICE_CACHE_CHARS) return;
+    while (this.audioVoiceCache.size >= this.MAX_VOICE_CACHE_ITEMS) {
+      const firstKey = this.audioVoiceCache.keys().next().value;
+      if (!firstKey) break;
+      this.audioVoiceCache.delete(firstKey);
+    }
+    this.audioVoiceCache.set(cacheKey, audioDataUrl);
+  }
+
   public getCachedVoiceAudio(text: string, voiceName: string = 'Aoede'): string | null {
     const cleanSpeech = this.cleanSpeechText(text);
     if (!cleanSpeech) return null;
@@ -97,30 +165,34 @@ export class GeminiService {
       return this.audioVoiceCache.get(cacheKey)!;
     }
 
-    // ⚡ PRIORIDAD #1: Motor local ultra-rapido CATORCE Voice Engine (http://127.0.0.1:8100) en AMD Ryzen 9 9950X3D
-    try {
-      const localRes = await axios.post(
-        'http://127.0.0.1:8100/synthesize',
-        {
-          text: cleanSpeech,
-          voice: selectedVoice,
-          rate: '+8%',
-          pitch: '+2Hz',
-          format: 'base64',
-        },
-        { timeout: 3500 },
-      );
-      if (localRes.data?.ok && localRes.data?.audioDataUrl) {
-        if (this.audioVoiceCache.size >= 300) {
-          const firstKey = this.audioVoiceCache.keys().next().value;
-          if (firstKey) this.audioVoiceCache.delete(firstKey);
+    // ⚡ PRIORIDAD #1: Motor de voz local (VOICE_ENGINE_URL o 127.0.0.1:8100 en local) con circuit breaker de 120s
+    const voiceUrl = this.getVoiceEngineUrl();
+    if (voiceUrl && Date.now() >= this.localVoiceCooldownUntil) {
+      const voiceTimeoutMs = Math.min(Math.max(Number(process.env.VOICE_ENGINE_TIMEOUT_MS || 2200), 600), 4000);
+      try {
+        const localRes = await axios.post(
+          `${voiceUrl}/synthesize`,
+          {
+            text: cleanSpeech,
+            voice: selectedVoice,
+            rate: '+8%',
+            pitch: '+2Hz',
+            format: 'base64',
+          },
+          {
+            timeout: voiceTimeoutMs,
+            headers: this.getLocalGatewayHeaders(),
+          },
+        );
+        if (localRes.data?.ok && localRes.data?.audioDataUrl) {
+          this.rememberVoiceAudio(cacheKey, cleanSpeech, localRes.data.audioDataUrl);
+          this.logger.debug(`[Voice Engine] Sintesis neural (${localRes.data.latencyMs}ms, cached: ${localRes.data.cached})`);
+          return localRes.data.audioDataUrl;
         }
-        this.audioVoiceCache.set(cacheKey, localRes.data.audioDataUrl);
-        this.logger.debug(`[Voice Engine Local 8100] Sintesis neural ultra-rapida (${localRes.data.latencyMs}ms, cached: ${localRes.data.cached})`);
-        return localRes.data.audioDataUrl;
+      } catch (err: any) {
+        const reason = err?.response?.status ? `HTTP ${err.response.status}` : (err?.code || err?.message || 'error');
+        this.tripLocalCooldown('voice', reason);
       }
-    } catch {
-      // Fallback transparente a cloud Gemini si el microservicio local aun no ha levantado
     }
 
     let attempts = 0;
@@ -222,9 +294,9 @@ export class GeminiService {
    * ðŸ§¬ Genera un vector embedding para la base de datos vectorial ia_brain
    */
   public async generateEmbedding(text: string): Promise<number[]> {
+    const cleanText = (text || '').slice(0, 6000).trim();
+    if (!cleanText) return [];
     try {
-      const cleanText = (text || '').slice(0, 6000).trim();
-      if (!cleanText) return [];
       const result = await this.executeWithRetry(async (genAI) => {
         const model = genAI.getGenerativeModel({ model: 'models/gemini-embedding-001' });
         return await model.embedContent(cleanText);
@@ -232,7 +304,156 @@ export class GeminiService {
       return result?.embedding?.values || [];
     } catch (err: any) {
       this.logger.warn(`âš ï¸ Fallback embedding ligero activado: ${err.message}`);
+      const localEmb = await this.tryLocalOllamaEmbedding(cleanText);
+      if (localEmb.length > 0) return localEmb;
       return [];
+    }
+  }
+
+  private buildOllamaChatPayload(
+    prompt: string,
+    systemInstruction: string | undefined,
+    options: {
+      jsonMode?: boolean;
+      maxOutputTokens?: number;
+      temperature?: number;
+    } | undefined,
+    stream: boolean,
+  ) {
+    const cfg = this.getLocalLlmConfig();
+    const messages: Array<{ role: string; content: string }> = [];
+    if (systemInstruction) {
+      messages.push({ role: 'system', content: systemInstruction });
+    }
+    messages.push({ role: 'user', content: prompt });
+    return {
+      model: cfg.model,
+      stream,
+      keep_alive: process.env.OLLAMA_KEEP_ALIVE || '3m',
+      ...(options?.jsonMode ? { format: 'json' } : {}),
+      options: {
+        temperature: options?.temperature ?? 0.25,
+        num_predict: options?.maxOutputTokens ?? 600,
+        num_ctx: 4096,
+      },
+      messages,
+    };
+  }
+
+  private async tryLocalOllamaEmbedding(cleanText: string): Promise<number[]> {
+    const cfg = this.getLocalLlmConfig();
+    if (!cfg.available || !cfg.embedModel) return [];
+    this.activeLocalLlmCalls += 1;
+    try {
+      const res = await axios.post(
+        `${cfg.url}/api/embeddings`,
+        {
+          model: cfg.embedModel,
+          prompt: cleanText,
+          keep_alive: process.env.OLLAMA_KEEP_ALIVE || '3m',
+        },
+        { timeout: 2500, headers: this.getLocalGatewayHeaders() },
+      );
+      return Array.isArray(res.data?.embedding) ? res.data.embedding : [];
+    } catch {
+      return [];
+    } finally {
+      this.activeLocalLlmCalls = Math.max(0, this.activeLocalLlmCalls - 1);
+    }
+  }
+
+  private async tryLocalOllamaGenerate(
+    prompt: string,
+    systemInstruction?: string,
+    options?: {
+      jsonMode?: boolean;
+      maxOutputTokens?: number;
+      temperature?: number;
+      timeoutMs?: number;
+    },
+  ): Promise<string | null> {
+    const cfg = this.getLocalLlmConfig();
+    if (!cfg.available) return null;
+    this.activeLocalLlmCalls += 1;
+    try {
+      const payload = this.buildOllamaChatPayload(prompt, systemInstruction, options, false);
+      const res = await axios.post(`${cfg.url}/api/chat`, payload, {
+        timeout: Math.min(options?.timeoutMs ?? 8000, 12000),
+        headers: this.getLocalGatewayHeaders(),
+      });
+      const content = String(res.data?.message?.content || '').trim();
+      if (content) {
+        this.logger.debug(`[Local LLM ${cfg.model}] Respuesta completada (${content.length} chars)`);
+        return content;
+      }
+      return null;
+    } catch (err: any) {
+      const status = err?.response?.status;
+      if (status !== 400) {
+        this.tripLocalCooldown('llm', status ? `HTTP ${status}` : (err?.code || err?.message || 'error'));
+      }
+      return null;
+    } finally {
+      this.activeLocalLlmCalls = Math.max(0, this.activeLocalLlmCalls - 1);
+    }
+  }
+
+  private async *tryLocalOllamaStream(
+    prompt: string,
+    systemInstruction?: string,
+    options?: {
+      maxOutputTokens?: number;
+      temperature?: number;
+      timeoutMs?: number;
+    },
+  ): AsyncGenerator<string> {
+    const cfg = this.getLocalLlmConfig();
+    if (!cfg.available) return;
+    this.activeLocalLlmCalls += 1;
+    let respStream: any = null;
+    try {
+      const payload = this.buildOllamaChatPayload(prompt, systemInstruction, options, true);
+      const res = await axios.post(`${cfg.url}/api/chat`, payload, {
+        timeout: Math.min(options?.timeoutMs ?? 9000, 14000),
+        responseType: 'stream',
+        headers: this.getLocalGatewayHeaders(),
+      });
+      respStream = res.data;
+      let buffer = '';
+      for await (const chunk of respStream) {
+        buffer += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+        let nlIdx = buffer.indexOf('\n');
+        while (nlIdx !== -1) {
+          const line = buffer.slice(0, nlIdx).trim();
+          buffer = buffer.slice(nlIdx + 1);
+          nlIdx = buffer.indexOf('\n');
+          if (!line) continue;
+          try {
+            const parsed = JSON.parse(line);
+            const delta = parsed?.message?.content;
+            if (delta) yield String(delta);
+          } catch {
+            // Skip malformed partial frame
+          }
+        }
+      }
+      const tail = buffer.trim();
+      if (tail) {
+        try {
+          const parsed = JSON.parse(tail);
+          if (parsed?.message?.content) yield String(parsed.message.content);
+        } catch {}
+      }
+    } catch (err: any) {
+      const status = err?.response?.status;
+      if (status !== 400) {
+        this.tripLocalCooldown('llm', status ? `HTTP ${status}` : (err?.code || err?.message || 'stream_error'));
+      }
+    } finally {
+      try {
+        respStream?.destroy?.();
+      } catch {}
+      this.activeLocalLlmCalls = Math.max(0, this.activeLocalLlmCalls - 1);
     }
   }
 
@@ -287,7 +508,7 @@ export class GeminiService {
   }
 
   /**
-   * 🧠 Ejecuta un prompt estructurado o conversacional con Gemini (~750ms) con failover automático ante 503/404
+   * 🧠 Ejecuta un prompt estructurado o conversacional con Gemini (~750ms) con failover automático ante 503/404 y respaldo en Ollama local
    */
   public async generateStructuredOrNatural(
     prompt: string,
@@ -297,36 +518,48 @@ export class GeminiService {
       maxOutputTokens?: number;
       temperature?: number;
       timeoutMs?: number;
+      preferLocal?: boolean;
     },
   ): Promise<string> {
-    return await this.runWithModelFallback(async (modelName) => {
-      const generationConfig: Record<string, any> = {
-        temperature: options?.temperature ?? 0.25,
-        maxOutputTokens: options?.maxOutputTokens ?? 900,
-      };
-      if (options?.jsonMode) {
-        generationConfig.responseMimeType = 'application/json';
-      }
-      if (modelName.includes('gemini-2.5')) {
-        generationConfig.thinkingConfig = { thinkingBudget: 0 };
-      }
-      const result = await this.executeWithRetry(async (genAI) => {
-        const model = genAI.getGenerativeModel(
-          {
-            model: modelName,
-            ...(systemInstruction ? { systemInstruction } : {}),
-            generationConfig,
-          },
-          { timeout: options?.timeoutMs ?? 12000 },
-        );
-        return await model.generateContent(prompt);
+    if (options?.preferLocal && this.getLocalLlmConfig().mode === 'offload_light') {
+      const offloaded = await this.tryLocalOllamaGenerate(prompt, systemInstruction, options);
+      if (offloaded) return offloaded;
+    }
+
+    try {
+      return await this.runWithModelFallback(async (modelName) => {
+        const generationConfig: Record<string, any> = {
+          temperature: options?.temperature ?? 0.25,
+          maxOutputTokens: options?.maxOutputTokens ?? 900,
+        };
+        if (options?.jsonMode) {
+          generationConfig.responseMimeType = 'application/json';
+        }
+        if (modelName.includes('gemini-2.5')) {
+          generationConfig.thinkingConfig = { thinkingBudget: 0 };
+        }
+        const result = await this.executeWithRetry(async (genAI) => {
+          const model = genAI.getGenerativeModel(
+            {
+              model: modelName,
+              ...(systemInstruction ? { systemInstruction } : {}),
+              generationConfig,
+            },
+            { timeout: options?.timeoutMs ?? 12000 },
+          );
+          return await model.generateContent(prompt);
+        });
+        return result.response.text().trim();
       });
-      return result.response.text().trim();
-    });
+    } catch (geminiErr) {
+      const localFallback = await this.tryLocalOllamaGenerate(prompt, systemInstruction, options);
+      if (localFallback) return localFallback;
+      throw geminiErr;
+    }
   }
 
   /**
-   * ⚡ Transmite tokens en vivo desde Gemini (SSE / streaming de baja latencia) con failover automático ante 503/404
+   * ⚡ Transmite tokens en vivo desde Gemini (SSE / streaming de baja latencia) con failover automático ante 503/404 y respaldo en Ollama local
    */
   public async *generateStream(
     prompt: string,
@@ -335,8 +568,18 @@ export class GeminiService {
       maxOutputTokens?: number;
       temperature?: number;
       timeoutMs?: number;
+      preferLocal?: boolean;
     },
   ): AsyncGenerator<string> {
+    if (options?.preferLocal && this.getLocalLlmConfig().mode === 'offload_light') {
+      let localEmitted = false;
+      for await (const delta of this.tryLocalOllamaStream(prompt, systemInstruction, options)) {
+        localEmitted = true;
+        yield delta;
+      }
+      if (localEmitted) return;
+    }
+
     const generationConfig: Record<string, any> = {
       temperature: options?.temperature ?? 0.25,
       maxOutputTokens: options?.maxOutputTokens ?? 450,
@@ -344,10 +587,10 @@ export class GeminiService {
 
     const models = this.getModelFallbackOrder();
     let lastError: any;
+    let emittedAny = false;
 
     for (let i = 0; i < models.length; i++) {
       const modelName = models[i];
-      let emittedAny = false;
       const modelGenConfig: Record<string, any> = {
         ...generationConfig,
         ...(modelName.includes('gemini-2.5') ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
@@ -382,8 +625,17 @@ export class GeminiService {
             continue;
           }
         }
-        throw err;
+        break;
       }
+    }
+
+    if (!emittedAny) {
+      let fallbackEmitted = false;
+      for await (const delta of this.tryLocalOllamaStream(prompt, systemInstruction, options)) {
+        fallbackEmitted = true;
+        yield delta;
+      }
+      if (fallbackEmitted) return;
     }
     if (lastError) throw lastError;
   }
@@ -660,11 +912,24 @@ export class GeminiService {
 
   getApiKeysStatus(): any {
     const activeKey = this.getCurrentApiKey()?.key || this.liveApiKey;
+    const localCfg = this.getLocalLlmConfig();
+    const voiceUrl = this.getVoiceEngineUrl();
+    const now = Date.now();
     return {
       totalKeys: this.apiKeys.length,
       currentKeyIndex: this.currentKeyIndex + 1,
       hasLiveApiKey: Boolean(activeKey),
       liveKeyMasked: activeKey ? `${activeKey.slice(0, 8)}...${activeKey.slice(-4)}` : null,
+      localNodes: {
+        voiceEngineConfigured: Boolean(voiceUrl),
+        voiceCooldownActive: now < this.localVoiceCooldownUntil,
+        voiceCacheItems: this.audioVoiceCache.size,
+        localLlmConfigured: Boolean(localCfg.url),
+        localLlmModel: localCfg.model,
+        localLlmMode: localCfg.mode,
+        localLlmCooldownActive: now < this.localLlmCooldownUntil,
+        activeLocalLlmCalls: this.activeLocalLlmCalls,
+      },
       keys: this.apiKeys.map((key, index) => ({
         keyNumber: index + 1,
         requestCount: key.requestCount,

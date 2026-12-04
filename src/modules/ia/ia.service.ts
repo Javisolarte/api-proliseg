@@ -3925,13 +3925,14 @@ Mensaje del usuario: "${userQuery}"`;
    */
   private async synthesizeWithOptionalStream(
     prompt: string,
-    options: { maxOutputTokens?: number; temperature?: number; timeoutMs?: number },
+    options: { maxOutputTokens?: number; temperature?: number; timeoutMs?: number; preferLocal?: boolean },
     fallbackFn: () => string,
     emit?: (evt: CatorceStreamEvent) => void,
   ): Promise<string> {
+    const llmOpts = { ...options, preferLocal: options?.preferLocal ?? true };
     if (!emit) {
       try {
-        return await this.geminiService.generateStructuredOrNatural(prompt, undefined, options);
+        return await this.geminiService.generateStructuredOrNatural(prompt, undefined, llmOpts);
       } catch {
         return fallbackFn();
       }
@@ -3939,7 +3940,7 @@ Mensaje del usuario: "${userQuery}"`;
 
     let accumulated = '';
     try {
-      for await (const delta of this.geminiService.generateStream(prompt, undefined, options)) {
+      for await (const delta of this.geminiService.generateStream(prompt, undefined, llmOpts)) {
         accumulated += delta;
         emit({ type: 'delta', text: delta });
       }

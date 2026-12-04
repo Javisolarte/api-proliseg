@@ -758,8 +758,8 @@ export class CatorceBrainService {
   }
 
   private cosineSimilarity(a: number[], b: number[]): number {
-    const len = Math.min(a.length, b.length);
-    if (len < 8) return 0;
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length || a.length < 8) return 0;
+    const len = a.length;
     let dot = 0;
     let na = 0;
     let nb = 0;
