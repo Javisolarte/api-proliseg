@@ -821,18 +821,32 @@ export class IaService {
       }
 
       // =========================================================================
-      // 0-0: MISIÓN OPERATIVA ENCADENADA: AUDITORÍA INTEGRAL DE PUESTO (MULTI-TOOL)
-      // Ej: «CATORCE, revisa Cabrachi, identifica las novedades críticas de hoy, verifica si hay cámaras desconectadas, comprueba la cobertura de turnos y prepárame un informe ejecutivo para gerencia.»
+      // 0-0: MISIÓN OPERATIVA ENCADENADA: AUDITORÍA INTEGRAL DE CUALQUIER PUESTO (MULTI-TOOL)
       // =========================================================================
       const isChainedMission =
-        (/\b(revisa|audita|inspecciona|analiza|como estamos|como va|como esta|situacion|estado)\b/i.test(qNorm) &&
-          /\b(cabrachi|puesto|minutas|camaras|turnos|informe ejecutivo|mision)\b/i.test(qNorm) &&
-          (/\b(informe|gerencia|auditoria|novedades criticas|cobertura|completa|hoy)\b/i.test(qNorm) || /\bcabrachi\b/i.test(qNorm))) ||
         /\b(mision operativa|auditoria integral|auditoria completa)\b/i.test(qNorm) ||
-        (/\b(revisa|audita|como esta|como estamos|como va)\b/i.test(qNorm) && /\b(cabrachi|puesto)\b/i.test(qNorm));
+        (/\b(audita|auditoria)\b/i.test(qNorm) &&
+          /\b(puesto|edificio|conjunto|sede|torre|unidad|minutas|camaras|turnos|cobertura|hoy)\b/i.test(qNorm)) ||
+        (/\b(revisa|audita|inspecciona|analiza)\b/i.test(qNorm) &&
+          /\b(informe ejecutivo|gerencia)\b/i.test(qNorm) &&
+          /\b(minutas|novedades|camaras|turnos|cobertura)\b/i.test(qNorm));
 
       if (isChainedMission) {
-        const mission = await this.catorceBrain.executeChainedOperationalMission(userQuery, user);
+        const mission = await this.catorceBrain.executeChainedOperationalMission(correctedQuery, user);
+        if (mission?.notFound) {
+          const ej = (mission.ejemplosPuestos || []).slice(0, 4).join(', ');
+          const askMissionMsg = `${activeUserName}, ¿sobre cuál puesto o sede desea ejecutar la auditoría integral${ej ? ` (ej. ${ej})` : ''}?`;
+          emit?.({ type: 'delta', text: askMissionMsg });
+          const audioUrl = await this.generateVoiceIfRequested(askMissionMsg, canal);
+          return {
+            ok: true,
+            assistant: 'CATORCE',
+            actionExecuted: 'PREGUNTA_PUESTO_AUDITORIA',
+            message: askMissionMsg,
+            audioUrl,
+            latencyMs: Date.now() - startTime,
+          };
+        }
 
         const linesMinutas = mission.fases.fase1_minutas.registros.slice(0, 3).map((r: any) => '  * [' + r.criticidad + '] ' + r.hora + ' - ' + r.detalle + ' *(Responsable: ' + r.responsable + ')*').join('\n');
         const linesCams = mission.fases.fase2_videovigilancia.dispositivos.map((d: any) => '  * **' + d.nombre + '** (IP: ' + d.ip + '): Estado ' + d.estadoFisico + ' | RTSP: ' + d.puertoRtsp + ' | Latencia: ' + d.latenciaMs + ' ms').join('\n');
@@ -1342,8 +1356,8 @@ ${linesPruebas}
         }
 
         const msg = `${activeUserName}, he consultado el estado en vivo de los dispositivos de videovigilancia y control de acceso:\n\n* Total de equipos fuera de línea o con falla: **${count}**\n\n${count > 0
-            ? tableText + '\n\nSe sugiere despachar orden de revisión técnica a los puestos afectados.'
-            : 'Todos los dispositivos IoT y cámaras registrados se encuentran actualmente en línea y transmitiendo con normalidad.'
+          ? tableText + '\n\nSe sugiere despachar orden de revisión técnica a los puestos afectados.'
+          : 'Todos los dispositivos IoT y cámaras registrados se encuentran actualmente en línea y transmitiendo con normalidad.'
           }`;
 
         const voiceSnippet = count > 0
@@ -1368,35 +1382,96 @@ ${linesPruebas}
       }
 
       // =========================================================================
-      // 0-7: INFORME Y REPORTE DE NOVEDADES DEL DÍA EN PDF
+      // 0-7: CONSULTA E INFORME DE MINUTAS / NOVEDADES DEL DÍA (GLOBAL O POR CUALQUIER PUESTO)
       // =========================================================================
-      const isInformeNovedadesHoy =
-        /\b(informe|reporte)\b.*\b(novedades|minutas|gerencia|general|ejecutivo|operativo)\b/i.test(qNorm) || /\b(novedades de hoy|minutas de hoy|reporte de hoy|prepara el informe|informe para gerencia)\b/i.test(qNorm);
+      const isWriteMinutaVerb =
+        /\b(registra|registrar|reporta|reportar|asentar|asienta|anota|anotar|dar|pon|poner|agrega|agregar|ingresa|ingresar|crea|crear|deja|dejar|cargar|carga|actualiza|corrige|modifica|cierra)\b/i.test(
+          qNorm,
+        );
+      const wantsMinutasReportPdf =
+        !isWriteMinutaVerb &&
+        (/\b(informe|reporte|pdf|descarga)\b.*\b(novedades|minutas|gerencia|ejecutivo)\b/i.test(qNorm) ||
+          /\b(prepara el informe|informe para gerencia)\b/i.test(qNorm));
+      const wantsTodayMinutasList =
+        !isWriteMinutaVerb &&
+        (/\b(novedades de hoy|minutas de hoy|reporte de hoy|que minutas hay hoy|que novedades hay hoy|cuales son las minutas de hoy|cuales novedades hay hoy|minutas del dia|novedades del dia)\b/i.test(
+          qNorm,
+        ) ||
+          (/\b(que|cuales|ver|mostrar|muestra|listar|lista|dame|dime)\b.*\b(minutas|novedades)\b.*\b(hoy|dia)\b/i.test(
+            qNorm,
+          )));
 
-      if (isInformeNovedadesHoy) {
-        const minutasHoy = await this.catorceBrain.toolGenerarInformeNovedadesHoy(undefined, user);
+      if (wantsMinutasReportPdf || wantsTodayMinutasList) {
+        const telemetryNow = await this.catorceBrain.getRealtimeBrainTelemetry(user);
+        const entNow = this.catorceBrain.resolveQueryEntitiesAndContext(correctedQuery, user, telemetryNow);
+        const regexPuesto = userQuery.match(/(?:de|del|en|para)\s+(?:el\s+|la\s+)?(?:puesto|edificio|conjunto|sede|torre)?\s*([a-zA-Z0-9_\s\u00e1\u00e9\u00ed\u00f3\u00fa\u00c1\u00c9\u00cd\u00d3\u00da\u00f1\u00d1]{3,40})$/i);
+        const puestoFilter =
+          entNow.resolvedPuesto?.nombre ||
+          (regexPuesto && !/\b(hoy|dia|gerencia|general|ejecutivo|prolicontrol|pdf)\b/i.test(regexPuesto[1])
+            ? regexPuesto[1].trim()
+            : undefined);
+
+        const minutasHoy = await this.catorceBrain.toolGenerarInformeNovedadesHoy(puestoFilter, user);
+        const scopeLabel = entNow.resolvedPuesto?.nombre || (minutasHoy[0]?.puesto?.nombre && puestoFilter ? minutasHoy[0].puesto.nombre : '');
         const hoy = new Date().toLocaleDateString('es-CO', { day: 'numeric', month: 'long', year: 'numeric' });
+
+        if (!wantsMinutasReportPdf) {
+          const previewLines = minutasHoy
+            .slice(0, 6)
+            .map(
+              (m: any, idx: number) =>
+                `${idx + 1}. **${m.puesto?.nombre || scopeLabel || 'Puesto'}** (${m.hora || '-'} · ${(m.tipo_novedad || 'Novedad')}) — ${(m.detalle_novedad || m.descripcion || m.contenido || '').replace(/\s+/g, ' ').slice(0, 110)}`,
+            )
+            .join('\n');
+          const listMsg =
+            minutasHoy.length > 0
+              ? `${activeUserName}, en la consulta de hoy${scopeLabel ? ` para **${scopeLabel}**` : ''} figuran **${minutasHoy.length}** minutas registradas:\n\n${previewLines}${minutasHoy.length > 6 ? `\n\n*(+${minutasHoy.length - 6} registros adicionales)*` : ''}`
+              : `${activeUserName}, en la consulta de hoy${scopeLabel ? ` para **${scopeLabel}**` : ''} no se registran minutas o novedades hasta el momento.`;
+
+          emit?.({ type: 'delta', text: listMsg });
+          const voiceShort =
+            minutasHoy.length > 0
+              ? `${activeUserName}, hoy figuran ${minutasHoy.length} minutas registradas${scopeLabel ? ` en ${scopeLabel}` : ''}.`
+              : `${activeUserName}, hoy aún no se registran minutas${scopeLabel ? ` en ${scopeLabel}` : ''}.`;
+          const audioUrl = await this.generateVoiceIfRequested(voiceShort, canal);
+          this.catorceBrain.appendConversationTurn(user, userQuery, listMsg, canal, ['minutas'], ['CATORCE-OPS:consultarMinutasHoy']);
+          return {
+            ok: true,
+            assistant: 'CATORCE',
+            actionExecuted: 'CONSULTA_MINUTAS_HOY',
+            activatedNodes: ['minutas'],
+            toolsUsed: ['CATORCE-OPS:consultarMinutasHoy'],
+            interactiveResults: {
+              type: 'table_novedades_report',
+              data: minutasHoy,
+            },
+            message: listMsg,
+            audioUrl,
+            latencyMs: Date.now() - startTime,
+          };
+        }
 
         const rows = minutasHoy.map((m: any) => [
           m.hora || '-',
-          m.puesto?.nombre || 'Puesto General',
+          m.puesto?.nombre || scopeLabel || 'Puesto General',
           m.tipo_novedad || 'Novedad',
-          (m.detalle_novedad || '').slice(0, 80),
+          (m.detalle_novedad || m.descripcion || m.contenido || '').replace(/\s+/g, ' ').slice(0, 90),
           (m.nivel_riesgo || 'medio').toUpperCase(),
         ]);
 
         const pdfDoc = {
           filename: `Informe_Novedades_${new Date().toISOString().slice(0, 10)}.pdf`,
-          title: 'INFORME DIARIO DE NOVEDADES Y MINUTAS',
+          title: `INFORME DIARIO DE NOVEDADES Y MINUTAS${scopeLabel ? ` - ${scopeLabel.toUpperCase()}` : ''}`,
           subtitle: `PROLISEG LTDA - Centro de Control y Monitoreo (${hoy})`,
           generatedAt: new Date().toLocaleString('es-CO'),
-          summary: `Se consolidaron un total de ${minutasHoy.length} novedades de radio-operación registradas durante el turno actual.`,
+          summary: `Se consolidaron un total de ${minutasHoy.length} novedades registradas${scopeLabel ? ` en ${scopeLabel}` : ''} durante la jornada.`,
           columns: ['Hora', 'Puesto', 'Tipo', 'Detalle Novedad', 'Riesgo'],
           rows,
         };
 
-        const msg = `${activeUserName}, he generado el informe consolidado de novedades para el día de hoy (${hoy}):\n\n* Total de novedades registradas: **${minutasHoy.length}**\n\nEl documento PDF oficial ha sido compilado y preparado para su descarga o visualización inmediata en el visor interactivo.`;
-        const voiceSnippet = `${activeUserName}, he generado el informe oficial de novedades del día con ${minutasHoy.length} registros. Ya está disponible en pantalla para su descarga y visualización.`;
+        const msg = `${activeUserName}, he generado el informe de novedades de hoy${scopeLabel ? ` para **${scopeLabel}**` : ''} (${hoy}) con **${minutasHoy.length}** registro(s). Ya está listo en pantalla para visualización o descarga en PDF.`;
+        emit?.({ type: 'delta', text: msg });
+        const voiceSnippet = `${activeUserName}, informe de novedades de hoy generado con ${minutasHoy.length} registros.`;
         const audioUrl = await this.generateVoiceIfRequested(voiceSnippet, canal);
         this.catorceBrain.appendConversationTurn(user, userQuery, msg, canal, ['minutas'], ['CATORCE-PDF:informeNovedadesHoy']);
         return {
@@ -1442,8 +1517,8 @@ ${linesPruebas}
         }
 
         const msg = `${activeUserName}, he consultado los expedientes de personal en Prolicontrol:\n\n* Total de colaboradores con documentación vencida: **${count}**\n\n${count > 0
-            ? listText + '\n\nSe recomienda notificar a Coordinación Operativa para la renovación de afiliaciones.'
-            : 'Todos los colaboradores activos cuentan con su documentación y seguridad social al día en el sistema.'
+          ? listText + '\n\nSe recomienda notificar a Coordinación Operativa para la renovación de afiliaciones.'
+          : 'Todos los colaboradores activos cuentan con su documentación y seguridad social al día en el sistema.'
           }`;
 
         const voiceSnippet = count > 0
@@ -1749,53 +1824,22 @@ ${linesPruebas}
       const isPresentationIntent = /\b(presentate|quien eres|quien sos|que eres|que haces|presentate por favor|cuentame de ti|presentacion|cual es tu funcion|para que sirves)\b/i.test(qNorm);
 
       if (isPresentationIntent) {
-
-        const presMsg = `Soy CATORCE, la Inteligencia Artificial Central y Segundo Cerebro Operativo de PROLISEG LTDA en la plataforma Prolicontrol.
-
-
-
-Mi propósito es supervisar, optimizar y controlar en tiempo real toda la operación de seguridad de la compañía con acceso omnisciente a la plataforma:
-
-
-
-1. Gestión de Puestos y Sedes: Monitoreo continuo de puestos de trabajo, coberturas, turnos y novedades de servicio.
-
-2. Gestión de Personal y Empleados: Consulta de expedientes, asignaciones, dotaciones, descansos, fechas de nacimiento y cumpleaños de los colaboradores.
-
-3. Seguridad Social y Afiliaciones: Consulta y registro en vivo de EPS, Fondos de Pensión y ARL para todo el personal.
-
-4. Control de Acceso e IoT: Supervisión en tiempo real de dispositivos biométricos, cerraduras y estado de puertas.
-
-5. Minutas y Novedades por Voz: Registro y auditoría de reportes de radio-operación al instante.
-
-6. Generación de Informes: Creación autónoma de reportes ejecutivos oficiales en formato PDF bajo demanda.
-
-
-
-Estoy conectada a la base de datos de PROLISEG LTDA para responder sus preguntas y ejecutar acciones autorizadas al instante. ¿En qué le puedo colaborar hoy, ${activeUserName}?`;
-
-
-
+        const presLead = vocativeCtrl.includeThisTurn ? `${activeUserName}, soy CATORCE` : 'Soy CATORCE';
+        const presMsg = `${presLead}, la inteligencia artificial operativa de PROLISEG LTDA en Prolicontrol. Superviso y gestiono en tiempo real puestos, personal, minutas, turnos, controles de acceso, nómina y reportes ejecutivos. ¿En qué le colaboro ahora?`;
+        emit?.({ type: 'delta', text: presMsg });
+        const audioUrl = await this.generateVoiceIfRequested(presMsg, canal);
         this.catorceBrain.appendConversationTurn(user, userQuery, presMsg, canal, ['core', 'brain'], ['CATORCE-CORE:selfPresentation']);
-
         return {
-
           ok: true,
-
           assistant: 'CATORCE',
-
           actionExecuted: 'PRESENTACION_CATORCE',
-
           activatedNodes: ['core', 'brain'],
-
           toolsUsed: ['CATORCE-CORE:selfPresentation'],
-
           message: presMsg,
-
+          audioUrl,
+          audioDataUrl: audioUrl,
           latencyMs: Date.now() - startTime,
-
         };
-
       }
 
 
@@ -4096,7 +4140,7 @@ Mensaje del usuario: "${userQuery}"`;
 
     // 3. Identidad y saludos
     if (/\b(como te llamas|cual es tu nombre|tu nombre|quien eres|quien sos|presentate)\b/i.test(qNorm)) {
-      return `Soy CATORCE (también me puede llamar 14), la Inteligencia Artificial Central de PROLISEG LTDA en Prolicontrol. ¿En qué le puedo colaborar, ${userLabel}?`;
+      return `Soy CATORCE, la inteligencia artificial operativa de PROLISEG LTDA en Prolicontrol. ¿En qué le colaboro, ${userLabel}?`;
     }
 
     if (/\b(hola|buenos dias|buenas tardes|buenas noches|como estas|como esta|estado general|como van)\b/i.test(qNorm)) {
@@ -5750,11 +5794,22 @@ Devuelve UN SOLO JSON valido con esta estructura exacta (sin markdown ni emojis)
 
     if (puestoNombre && detalle) {
       await this.catorceBrain.clearWorkingMemory(user);
+      const detectedTipo = /\brelevo\b/i.test(qNorm)
+        ? 'Relevo de Turno'
+        : /\bronda\b/i.test(qNorm)
+          ? 'Ronda Operativa'
+          : /\b(ingreso|visitante|visita)\b/i.test(qNorm)
+            ? 'Ingreso / Visitante'
+            : /\b(incidente|hurto|intrusion|emergencia)\b/i.test(qNorm)
+              ? 'Incidente Operativo'
+              : /\bsupervis/i.test(qNorm)
+                ? 'Supervisión'
+                : 'Novedad de Servicio';
       const resNov = await this.catorceBrain.toolRegistrarNovedadPuesto(
         {
           puestoNombre,
           detalleNovedad: detalle,
-          tipoNovedad: 'Novedad de Servicio',
+          tipoNovedad: detectedTipo,
           nivelRiesgo: /urgente|grave|critico|falla|dano|hurto|intrusion|emergencia/i.test(
             qNorm,
           )

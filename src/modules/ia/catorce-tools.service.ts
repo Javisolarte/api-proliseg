@@ -121,7 +121,7 @@ export class CatorceToolsService {
       {
         name: 'operacion_bd_prolicontrol',
         description:
-          'Inserta o actualiza registros en tablas permitidas de Prolicontrol (eps, fondos_pension, arl, puestos_trabajo, subpuestos_trabajo, clientes, contratos, vacaciones, incidentes, capacitaciones, vehiculos, inventario, pqrsf, turnos, asignacion_guardas_puesto, turnos_reemplazos). NUNCA usar para DELETE ni para crear usuarios.',
+          'Inserta o actualiza registros en cualquier tabla operativa permitida de Prolicontrol (minutas, novedades, empleados, puestos_trabajo, subpuestos_trabajo, clientes, contratos, turnos, asignacion_guardas_puesto, turnos_reemplazos, vacaciones, incidentes, capacitaciones, vehiculos, inventario, articulos_dotacion, dotaciones_empleado, pqrsf, visitantes, residentes, eps, fondos_pension, arl, etc.). NUNCA usar para DELETE ni para crear usuarios/credenciales.',
         parameters: {
           type: SchemaType.OBJECT,
           properties: {
@@ -430,7 +430,7 @@ export class CatorceToolsService {
       [/\b(contrato|contratos|cliente|clientes|nit)\b/, ['consultar_contrato', 'gestionar_comercial_y_facturacion']],
       [/\b(nomina|salario|salarios|deduccion|deducciones|pago|pagos|hora extra|periodo)\b/, ['gestionar_nomina_y_salarios']],
       [/\b(ronda|rondas|ruta|rutas|supervis|geocerca|asistencia|turno|turnos|relevo|guarda|puesto)\b/, ['gestionar_rondas_rutas_y_supervision']],
-      [/\b(radio|whatsapp|email|correo|notificacion|calendario|festivo|mensaje)\b/, ['gestionar_radio_y_comunicaciones']],
+      [/\b(radio|whatsapp|email|correo|notificacion|calendario|festivo|mensaje|minuta|minutas|novedad|novedades|bitacora)\b/, ['gestionar_radio_y_comunicaciones']],
       [/\b(visitante|visitantes|residente|residentes|lista|listas|placa|cedula|visita|visitas|sede)\b/, ['gestionar_visitantes_residentes_y_listas']],
       [/\b(aspirante|memorando|capacitacion|empleo|empleado|contrato|renuncia|despido|talento)\b/, ['gestionar_talento_humano_y_memorandos', 'consultar_documentos_vencidos']],
       [/\b(vencid|eps|arl|pension|curso|seguridad social|afiliacion)\b/, ['consultar_documentos_vencidos']],

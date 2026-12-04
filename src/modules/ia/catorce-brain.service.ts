@@ -3413,24 +3413,34 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
   }
 
   /**
-   * 📊 Tool: Consultar novedades del día para reporte
+   * 📊 Tool: Consultar novedades/minutas del día (global o filtradas dinámicamente por cualquier puesto con tolerancia ortográfica)
    */
   public async toolGenerarInformeNovedadesHoy(puestoFiltro?: string, user?: any) {
     const admin = this.supabase.getSupabaseAdminClient();
     const hoy = new Date().toISOString().slice(0, 10);
 
+    let resolvedPuesto: any = null;
+    if (puestoFiltro && puestoFiltro.trim()) {
+      const { matchedPuesto } = await this.resolvePuestoByNameOrContext(puestoFiltro, user);
+      resolvedPuesto = matchedPuesto;
+    }
+
     let qBuilder = admin
       .from('minutas')
-      .select('id, tipo_novedad, descripcion, contenido, nivel_riesgo, persona_involucrada, fecha, hora, puesto:puestos_trabajo(id, nombre, ciudad)')
+      .select('id, titulo, tipo_novedad, descripcion, contenido, nivel_riesgo, persona_involucrada, fecha, hora, puesto_id, puesto:puestos_trabajo(id, nombre, ciudad)')
       .eq('fecha', hoy)
       .order('hora', { ascending: false });
 
-    if (puestoFiltro) {
-      qBuilder = qBuilder.ilike('puesto.nombre', `%${puestoFiltro}%`);
+    if (resolvedPuesto?.id) {
+      qBuilder = qBuilder.eq('puesto_id', resolvedPuesto.id);
     }
 
     const { data: minutas } = await qBuilder.limit(30);
-    return minutas || [];
+    return (minutas || []).map((m: any) => ({
+      ...m,
+      detalle_novedad: m.descripcion || m.contenido || '',
+      puesto: Array.isArray(m.puesto) ? m.puesto[0] : (m.puesto || resolvedPuesto || null),
+    }));
   }
 
   // =========================================================================
@@ -3815,35 +3825,29 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
     const hoy = new Date().toISOString().slice(0, 10);
     const horaActual = new Date().toLocaleTimeString('es-CO');
 
-    // Paso 0: Identificar puesto objetivo (ej. Cabrachi)
-    const pClean = (targetPuestoQuery || '').replace(/\b(revisa|audita|auditoria|de|del|puesto|mision|operativa|informe|ejecutivo|gerencia)\b/gi, '').trim();
+    // Paso 0: Identificar puesto objetivo dinámicamente sobre TODOS los puestos de Prolicontrol (con tolerancia ortográfica y contexto)
+    const pClean = (targetPuestoQuery || '')
+      .replace(
+        /\b(catorce|14|por favor|haz|hacer|ejecuta|ejecutar|revisa|audita|inspecciona|analiza|auditoria|integral|completa|de|del|el|la|los|las|un|una|puesto|edificio|conjunto|sede|mision|operativa|informe|ejecutivo|para|gerencia|identifica|novedades|criticas|hoy|verifica|camaras|desconectadas|comprueba|cobertura|turnos)\b/gi,
+        ' ',
+      )
+      .replace(/\s+/g, ' ')
+      .trim();
 
-    let targetPuesto: any = null;
-    if (pClean) {
-      const { data: found } = await admin
-        .from('puestos_trabajo')
-        .select('id, nombre, ciudad, cliente_id, contrato_id, cliente:clientes(id, nombre_empresa, nit)')
-        .ilike('nombre', `%${pClean}%`)
-        .limit(1);
-      if (found && found.length > 0) targetPuesto = found[0];
+    const { matchedPuesto, allPuestos } = await this.resolvePuestoByNameOrContext(pClean, user);
+    if (!matchedPuesto) {
+      return {
+        notFound: true,
+        ejemplosPuestos: allPuestos.slice(0, 6).map((p: any) => p.nombre),
+      } as any;
     }
 
-    if (!targetPuesto) {
-      const { data: defPuesto } = await admin
-        .from('puestos_trabajo')
-        .select('id, nombre, ciudad, cliente_id, contrato_id, cliente:clientes(id, nombre_empresa, nit)')
-        .ilike('nombre', '%cabrachi%')
-        .limit(1);
-      if (defPuesto && defPuesto.length > 0) {
-        targetPuesto = defPuesto[0];
-      } else {
-        const { data: firstPuesto } = await admin
-          .from('puestos_trabajo')
-          .select('id, nombre, ciudad, cliente_id, contrato_id, cliente:clientes(id, nombre_empresa, nit)')
-          .limit(1);
-        targetPuesto = firstPuesto?.[0] || { id: 1, nombre: 'Puesto Cabrachi', ciudad: 'Pasto' };
-      }
-    }
+    const { data: enrichedArr } = await admin
+      .from('puestos_trabajo')
+      .select('id, nombre, ciudad, cliente_id, contrato_id, cliente:clientes(id, nombre_empresa, nit)')
+      .eq('id', matchedPuesto.id)
+      .limit(1);
+    const targetPuesto: any = enrichedArr?.[0] || matchedPuesto;
 
     const puestoId = targetPuesto.id;
     const puestoNombre = targetPuesto.nombre;
