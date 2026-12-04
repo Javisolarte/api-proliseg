@@ -266,12 +266,12 @@ export class IaService {
               this.catorceBrain.runSql(
                 `SELECT hecho_recordado FROM ia_brain.memoria_usuarios WHERE usuario_id = ${uid} AND clave = 'trato_preferido' AND activo = true ORDER BY created_at DESC LIMIT 1`,
               ),
-              new Promise<any[]>((resolve) => setTimeout(() => resolve([]), 1200)),
+              new Promise<any[]>((resolve) => setTimeout(() => resolve([]), 450)),
             ]);
             const matchName = memories?.[0]?.hecho_recordado?.match(/"([^"]+)"/);
             const resolved = matchName?.[1]?.trim() || userName;
             activeUserName = resolved;
-            this.preferredNameCache.set(uid, { name: resolved, expiresAt: Date.now() + 60_000 });
+            this.preferredNameCache.set(uid, { name: resolved, expiresAt: Date.now() + 600_000 });
           }
         }
       } catch { }
@@ -2801,10 +2801,11 @@ ${devRes.offline > 0
       emit?.({ type: 'status', activity: 'Consultando telemetría y Segundo Cerebro...' });
       const tCtxStart = Date.now();
       const hasClientHistory = Boolean(clientConversationHistory && clientConversationHistory.length > 0);
+      const needsSemanticManuals = /\b(protocolo|manual|procedimiento|regla|contingencia|politica|runbook|como se hace)\b/i.test(qNorm);
       const [telemetry, serverHistory, brainMatches, activeDirectives] = await Promise.all([
         this.catorceBrain.getRealtimeBrainTelemetry(user),
         hasClientHistory ? Promise.resolve([]) : this.catorceBrain.getRecentConversationHistory(user),
-        this.catorceBrain.searchCorporateBrain(correctedQuery),
+        this.catorceBrain.searchCorporateBrain(correctedQuery, needsSemanticManuals),
         this.catorceBrain.getActiveLearnedDirectives(user),
       ]);
       const contextMs = Date.now() - tCtxStart;
@@ -2947,7 +2948,7 @@ ${devRes.offline > 0
           `CONTEXTO RECIENTE:\n${historyFormatted || 'Inicio de conversación.'}`,
           entityAndNlpSection,
           `TELEMETRÍA PROLICONTROL:\n${compactTelemetry}`,
-          COMPACT_PROLICONTROL_CATALOG,
+          this.buildRelevantCatalogSection(qNorm),
           `MENSAJE ACTUAL DEL USUARIO: "${userQuery}"`,
         ]
           .filter(Boolean)
@@ -4071,10 +4072,27 @@ Mensaje del usuario: "${userQuery}"`;
       );
     }
 
-    if (activatedNodes.includes('empleados') || /\b(turno|relevo|reemplazo|programacion|horario)\b/.test(qNorm)) {
-      lines.push(
-        `- Turnos recientes: ${JSON.stringify((d.turnosRecientes || []).slice(0, 6).map((t: any) => ({ id: t.id, fecha: t.fecha, horario: `${t.hora_inicio}-${t.hora_fin}`, tipo: t.tipo_turno, puesto: t.puesto?.nombre, guarda: t.empleado?.nombre_completo })))}`,
-      );
+    if (activatedNodes.includes('empleados') || activatedNodes.includes('puestos') || /\b(turno|turnos|relevo|reemplazo|programacion|horario|libre|libres|descanso|disponible|cobertura|guarda|quien esta)\b/.test(qNorm)) {
+      const roster = d.rosterOperativo;
+      if (roster) {
+        const relevantPuestosRoster = matchByTokens(
+          roster.porPuesto || [],
+          (p: any) => `${p.nombre} ${p.ciudad}`,
+          6,
+          10,
+        );
+        lines.push(`- Cobertura por puesto hoy (${roster.fechaHoy}): ${JSON.stringify(relevantPuestosRoster)}`);
+        if ((roster.guardasDisponiblesHoy || []).length > 0) {
+          lines.push(`- Guardas libres / en descanso hoy: ${JSON.stringify(roster.guardasDisponiblesHoy.slice(0, 15))}`);
+        }
+        if ((roster.puestosSinCoberturaHoy || []).length > 0) {
+          lines.push(`- Puestos sin cobertura registrada hoy: ${JSON.stringify(roster.puestosSinCoberturaHoy.slice(0, 10))}`);
+        }
+      } else {
+        lines.push(
+          `- Turnos recientes: ${JSON.stringify((d.turnosRecientes || []).slice(0, 6))}`,
+        );
+      }
       if ((d.reemplazosRecientes || []).length > 0) {
         lines.push(`- Reemplazos recientes: ${JSON.stringify((d.reemplazosRecientes || []).slice(0, 5))}`);
       }
@@ -5559,6 +5577,37 @@ Devuelve UN SOLO JSON valido con esta estructura exacta (sin markdown ni emojis)
   /**
    * Respuestas deterministas en < 5ms desde telemetría en RAM (totales, filtros por ciudad, cumpleaños) sin esperar LLM ni SQL.
    */
+  private buildRelevantCatalogSection(qNorm: string): string {
+    const domainLines = COMPACT_PROLICONTROL_CATALOG.split(/\r?\n/).filter((l) => l.trim().startsWith('- '));
+    const matchers: Array<[RegExp, RegExp]> = [
+      [/\b(turno|turnos|horario|asigna|relevo|reemplazo|descanso|cobertura)\b/, /Turnos y Asignaciones/i],
+      [/\b(puesto|puestos|sede|sedes|subpuesto|edificio|conjunto|ubicacion)\b/, /Puestos y Sedes/i],
+      [/\b(empleado|guarda|vigilante|aspirante|memorando|capacitacion|vacacion|eps|arl|pension|curso|cedula|cumpleanos)\b/, /Talento Humano/i],
+      [/\b(nomina|salario|deduccion|hora extra|pago)\b/, /N[oó]mina/i],
+      [/\b(cliente|contrato|cotizacion|factura|nit|servicio)\b/, /Comercial y Facturaci[oó]n/i],
+      [/\b(alarma|panico|sirena|puerta|acceso|iot|dispositivo|camara|hikvision|dahua|visitante|residente|lista|placa)\b/, /Alarmas, P[aá]nico y Control de Acceso/i],
+      [/\b(ronda|ruta|supervis|asistencia|geocerca|gps|visita tecnica|estudio)\b/, /Rondas, Supervisi[oó]n/i],
+      [/\b(minuta|novedad|incidente|radio|whatsapp|correo|calendario|festivo|notificacion)\b/, /Radio-Operaci[oó]n, Minutas/i],
+      [/\b(dotacion|inventario|stock|comodato|proveedor|vehiculo|moto|soat)\b/, /Log[ií]stica, Dotaciones/i],
+      [/\b(pqrs|queja|encuesta|pdf|plantilla|firma|auditoria|kpi|bi|job|flag)\b/, /Atenci[oó]n, Documentos/i],
+    ];
+
+    const picked = new Set<string>();
+    for (const [qRx, lineRx] of matchers) {
+      if (qRx.test(qNorm)) {
+        for (const dl of domainLines) {
+          if (lineRx.test(dl)) picked.add(dl);
+        }
+      }
+    }
+    if (picked.size === 0) return COMPACT_PROLICONTROL_CATALOG;
+    // Incluir siempre Puestos y Talento Humano como tablas base relacionales
+    for (const dl of domainLines) {
+      if (/Puestos y Sedes|Talento Humano/i.test(dl)) picked.add(dl);
+    }
+    return `TABLAS RELEVANTES EN PROLICONTROL (public):\n${Array.from(picked).join('\n')}`;
+  }
+
   private async tryFastInMemoryTelemetryAnswer(
     userQuery: string,
     qNorm: string,
@@ -5570,7 +5619,7 @@ Devuelve UN SOLO JSON valido con esta estructura exacta (sin markdown ni emojis)
     emit?: (evt: CatorceStreamEvent) => void,
   ): Promise<any | null> {
     if (
-      /\b(crear|agregar|registrar|modificar|actualizar|inactivar|eliminar|asigna|abre|abrir|cierra|cerrar|reinicia|reiniciar|novedad|minuta|turno|vacacion|nomina|salario|alarma|panico|ronda|memorando|pdf|excel)\b/i.test(
+      /\b(crear|crea|agregar|agrega|registrar|registra|modificar|modifica|actualizar|actualiza|inactivar|inactiva|eliminar|elimina|asigna|asignar|programa|programar|abre|abrir|cierra|cerrar|reinicia|reiniciar|novedad|minuta|vacacion|nomina|salario|alarma|panico|ronda|memorando|pdf|excel|manana|ayer|semana pasada|mes pasado)\b/i.test(
         qNorm,
       )
     ) {
@@ -5578,13 +5627,17 @@ Devuelve UN SOLO JSON valido con esta estructura exacta (sin markdown ni emojis)
     }
 
     const asksEmployees = /\b(empleados?|guardas?|vigilantes?|personal|colaboradores?)\b/i.test(qNorm);
-    const asksPuestos = /\b(puestos?|sedes?)\b/i.test(qNorm);
+    const asksPuestos = /\b(puestos?|sedes?|edificios?|conjuntos?)\b/i.test(qNorm);
     const asksClients = /\b(clientes?|contratos?)\b/i.test(qNorm);
     const asksBirthday = /\b(cumpleanos|cumplen\s+anos?|cumple\s+anos?|nacimiento)\b/i.test(qNorm);
+    const asksShiftOrFree =
+      /\b(de turno|en turno|turnos? de hoy|quien cuida|quienes cuidan|quien esta en|quienes estan en|libre|libres|disponible|disponibles|descanso|descansando|sin puesto|sin asignar|descubierto|descubiertos|sin cobertura|sin guarda|donde esta|en que puesto esta|que turno tiene)\b/i.test(
+        qNorm,
+      );
     const isCountOrListQuestion =
-      /\b(cuantos|cuantas|total|numero|cantidad|hay|tenemos|lista|listar|cuales|quienes|muestra|dime)\b/i.test(qNorm);
+      /\b(cuantos|cuantas|total|numero|cantidad|hay|tenemos|lista|listar|cuales|quien|quienes|muestra|dime|como esta)\b/i.test(qNorm);
 
-    if (!isCountOrListQuestion && !asksBirthday) return null;
+    if (!isCountOrListQuestion && !asksBirthday && !asksShiftOrFree) return null;
     if (/\b(telefono|correo|direccion|nit|valor|cedula|eps|arl|pension|curso|vencid|camara|puerta|ip)\b/i.test(qNorm)) {
       return null;
     }
@@ -5592,6 +5645,7 @@ Devuelve UN SOLO JSON valido con esta estructura exacta (sin markdown ni emojis)
     const telemetry = await this.catorceBrain.getRealtimeBrainTelemetry(user);
     const k = telemetry?.kpis || {};
     const d = telemetry?.detalles || {};
+    const roster = d.rosterOperativo;
     const norm = (s: string) =>
       String(s || '')
         .toLowerCase()
@@ -5641,6 +5695,159 @@ Devuelve UN SOLO JSON valido con esta estructura exacta (sin markdown ni emojis)
         latencyMs: Date.now() - startTime,
       };
     };
+
+    // 0. Consultas operativas instantáneas en RAM de TURNOS, GUARDAS LIBRES, DESCANSO y COBERTURA DE TODOS LOS PUESTOS (< 5ms)
+    if (roster) {
+      const entityCtx = this.catorceBrain.resolveQueryEntitiesAndContext(userQuery, user, telemetry);
+
+      // 0A. ¿Quién está libre / disponible / en descanso / sin puesto hoy?
+      if (/\b(libre|libres|disponible|disponibles|en descanso|de descanso|descansando|sin puesto|sin asignar)\b/i.test(qNorm)) {
+        const onlyRest = /\b(descanso|descansando)\b/i.test(qNorm) && !/\b(libre|disponible|sin puesto)\b/i.test(qNorm);
+        const onlyUnassigned = /\b(sin puesto|sin asignar)\b/i.test(qNorm) && !/\b(descanso)\b/i.test(qNorm);
+        const rawPool: any[] = onlyRest
+          ? roster.guardasEnDescansoHoy || []
+          : onlyUnassigned
+            ? roster.guardasSinAsignacion || []
+            : roster.guardasDisponiblesHoy || [];
+        const pool = matchedCityNorm
+          ? rawPool.filter((g: any) => norm(g.ciudad).includes(matchedCityNorm))
+          : rawPool;
+        const cityNote = matchedCityLabel ? ` en ${matchedCityLabel}` : '';
+        if (pool.length === 0) {
+          return replyFast(
+            `${prefix}en la consulta de hoy no figuran guardas libres o en descanso${cityNote}.`,
+            'CONSULTA_GUARDAS_DISPONIBLES',
+            'empleados',
+            'CATORCE-OPS:fastRoster',
+          );
+        }
+        const preview = pool
+          .slice(0, 10)
+          .map((g: any) => (g.motivo ? `${g.nombre} (${g.motivo})` : g.puestoHabitual ? `${g.nombre} (descanso de ${g.puestoHabitual})` : g.nombre))
+          .join(', ');
+        const labelTipo = onlyRest ? 'en descanso hoy' : onlyUnassigned ? 'libres sin puesto asignado' : 'disponibles hoy (entre libres y descanso)';
+        return replyFast(
+          `${prefix}en el sistema hay **${pool.length}** colaboradores ${labelTipo}${cityNote}: ${preview}${pool.length > 10 ? ` y ${pool.length - 10} más` : ''}.`,
+          'CONSULTA_GUARDAS_DISPONIBLES',
+          'empleados',
+          'CATORCE-OPS:fastRoster',
+        );
+      }
+
+      // 0B. ¿Qué puestos están descubiertos / sin cobertura / sin guarda hoy?
+      if (/\b(descubierto|descubiertos|sin cobertura|sin guarda|sin turno)\b/i.test(qNorm)) {
+        const listUncov = (roster.puestosSinCoberturaHoy || []).filter(
+          (p: any) => !matchedCityNorm || norm(p.ciudad).includes(matchedCityNorm),
+        );
+        const cityNote = matchedCityLabel ? ` en ${matchedCityLabel}` : '';
+        if (listUncov.length === 0) {
+          return replyFast(
+            `${prefix}todos los puestos activos${cityNote} cuentan con personal asignado o turno programado hoy.`,
+            'CONSULTA_COBERTURA_PUESTOS',
+            'puestos',
+            'CATORCE-OPS:fastRoster',
+          );
+        }
+        const names = listUncov.slice(0, 10).map((p: any) => p.nombre).join(', ');
+        return replyFast(
+          `${prefix}en la consulta de hoy aparecen **${listUncov.length}** puesto(s) sin turno ni asignación activa${cityNote}: ${names}${listUncov.length > 10 ? ` y ${listUncov.length - 10} más` : ''}.`,
+          'CONSULTA_COBERTURA_PUESTOS',
+          'puestos',
+          'CATORCE-OPS:fastRoster',
+        );
+      }
+
+      // 0C. ¿Dónde está de turno / en qué puesto está un guarda específico hoy?
+      const targetEmp =
+        entityCtx.explicitEmpleado ||
+        (/\b(el|ella|ese guarda|ese empleado|ese vigilante)\b/i.test(qNorm) ? entityCtx.resolvedEmpleado : undefined);
+      if (
+        targetEmp &&
+        /\b(donde esta|en que puesto|que puesto tiene|que turno tiene|esta de turno|trabaja hoy)\b/i.test(qNorm)
+      ) {
+        const empId = Number(targetEmp.id);
+        const empName = targetEmp.nombre_completo;
+        const shift = (roster.guardasEnTurnoHoy || []).find((g: any) => Number(g.empleado_id) === empId);
+        if (shift) {
+          return replyFast(
+            `${prefix}**${empName}** se encuentra hoy en turno en **${shift.puesto}**${shift.subpuesto ? ` (${shift.subpuesto})` : ''}, horario ${shift.horario} (${shift.tipo_turno}).`,
+            'CONSULTA_TURNO_EMPLEADO',
+            'empleados',
+            'CATORCE-OPS:fastRoster',
+          );
+        }
+        const rest = (roster.guardasEnDescansoHoy || []).find((g: any) => Number(g.empleado_id) === empId);
+        if (rest) {
+          return replyFast(
+            `${prefix}**${empName}** figura hoy en **descanso**${rest.puestoHabitual ? ` (puesto habitual: ${rest.puestoHabitual})` : ''}.`,
+            'CONSULTA_TURNO_EMPLEADO',
+            'empleados',
+            'CATORCE-OPS:fastRoster',
+          );
+        }
+        const pAssigned = (roster.porPuesto || []).find((p: any) =>
+          (p.asignadosFijos || []).some((a: any) => Number(a.empleado_id) === empId),
+        );
+        if (pAssigned) {
+          return replyFast(
+            `${prefix}**${empName}** está asignado al puesto **${pAssigned.nombre}**, sin turno puntual registrado en la planilla de hoy.`,
+            'CONSULTA_TURNO_EMPLEADO',
+            'empleados',
+            'CATORCE-OPS:fastRoster',
+          );
+        }
+        return replyFast(
+          `${prefix}**${empName}** está activo en el sistema y figura libre sin puesto ni turno asignado hoy.`,
+          'CONSULTA_TURNO_EMPLEADO',
+          'empleados',
+          'CATORCE-OPS:fastRoster',
+        );
+      }
+
+      // 0D. ¿Quién está de turno / asignado en un puesto específico hoy?
+      const isAnaphoricPuesto = /\b(ahi|alli|alla|ese puesto|en ese puesto|ese edificio|en ese edificio)\b/i.test(qNorm);
+      const targetPuesto = entityCtx.explicitPuesto || (isAnaphoricPuesto ? entityCtx.resolvedPuesto : undefined);
+      if (
+        targetPuesto &&
+        /\b(quien|quienes|guarda|guardas|vigilante|vigilantes|personal|turno|turnos|cuida|cuidan|cubriendo|cubre|asignado|asignados|esta en|estan en|hay en)\b/i.test(
+          qNorm,
+        )
+      ) {
+        const pInfo = (roster.porPuesto || []).find(
+          (p: any) => Number(p.id) === Number(targetPuesto.id),
+        );
+        if (pInfo) {
+          const enTurno = pInfo.enTurnoHoy || [];
+          const fijos = pInfo.asignadosFijos || [];
+          const descanso = pInfo.enDescansoHoy || [];
+          const parts: string[] = [];
+          if (enTurno.length > 0) {
+            parts.push(
+              `de turno hoy (${enTurno.length}): ` +
+                enTurno
+                  .map((t: any) => `**${t.nombre}** (${t.tipo_turno} ${t.horario}${t.subpuesto ? ` · ${t.subpuesto}` : ''})`)
+                  .join(', '),
+            );
+          } else if (fijos.length > 0) {
+            parts.push(
+              `personal asignado al puesto (${fijos.length}): ` +
+                fijos.map((f: any) => `**${f.nombre}**${f.subpuesto ? ` (${f.subpuesto})` : ''}`).join(', '),
+            );
+          } else {
+            parts.push(`sin turno ni guarda asignado registrado hoy`);
+          }
+          if (descanso.length > 0) {
+            parts.push(`en descanso hoy: ${descanso.map((x: any) => x.nombre).join(', ')}`);
+          }
+          return replyFast(
+            `${prefix}en **${pInfo.nombre}** (${pInfo.ciudad || 'Prolicontrol'}) figura ${parts.join('; ')}.`,
+            'CONSULTA_ROSTER_PUESTO',
+            'puestos',
+            'CATORCE-OPS:fastRoster',
+          );
+        }
+      }
+    }
 
     // 1. Cumpleaños del mes en RAM (< 5ms)
     if (asksBirthday && empleados.length > 0) {

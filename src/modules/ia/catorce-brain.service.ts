@@ -60,7 +60,14 @@ export class CatorceBrainService {
   private corporateDbDocsCache: { docs: Array<any>; expiresAt: number } | null = null;
 
   public invalidateTelemetryCache() {
-    this.telemetryCache = null;
+    if (this.telemetryCache) {
+      this.telemetryCache.expiresAt = 0;
+      if (!this.telemetryInFlight) {
+        this.telemetryInFlight = this.fetchRealtimeBrainTelemetry().finally(() => {
+          this.telemetryInFlight = null;
+        });
+      }
+    }
   }
 
   /** Bloquea cualquier sentencia que elimine o destruya datos/estructura (DELETE, DROP, TRUNCATE, ALTER TABLE, REVOKE). */
@@ -329,6 +336,15 @@ export class CatorceBrainService {
 
     await this.syncLocalProlisegBrainFiles();
     this.backfillMissingBrainEmbeddings(6).catch(() => { });
+    this.getRealtimeBrainTelemetry().catch(() => { });
+    const refreshTimer = setInterval(() => {
+      if (!this.telemetryInFlight) {
+        this.telemetryInFlight = this.fetchRealtimeBrainTelemetry().finally(() => {
+          this.telemetryInFlight = null;
+        });
+      }
+    }, 45_000);
+    refreshTimer.unref?.();
   }
 
   /**
@@ -554,6 +570,7 @@ export class CatorceBrainService {
   private async fetchRealtimeBrainTelemetry(user?: any) {
 
     const admin = this.supabase.getSupabaseAdminClient();
+    const hoyColombiaStr = new Date(Date.now() - 5 * 3600_000).toISOString().slice(0, 10);
 
     const [
       puestosRes,
@@ -568,13 +585,14 @@ export class CatorceBrainService {
       fondosPensionRes,
       arlRes,
       turnosRes,
+      asignacionesRes,
       turnosReemplazosRes,
       brainDocsCount,
       userMemoryRes,
       recentAuditsRes,
       empContratosRes,
     ] = await Promise.all([
-      admin.from('puestos_trabajo').select('id, nombre, ciudad, direccion, activo, contrato_id').eq('activo', true),
+      admin.from('puestos_trabajo').select('id, nombre, ciudad, direccion, activo, contrato_id, cliente_id').eq('activo', true),
       admin.from('subpuestos_trabajo').select('id, nombre, puesto_id, guardas_activos, activo').eq('activo', true),
       admin.from('empleados').select('id, nombre_completo, cedula, ciudad, rol, activo, asignado, fecha_nacimiento, eps_id, fondo_pension_id, arl_id').eq('activo', true),
       admin.from('clientes').select('id, nombre_empresa, nit, telefono, contacto, activo').eq('activo', true),
@@ -585,7 +603,8 @@ export class CatorceBrainService {
       admin.from('eps').select('id, nombre, codigo').order('nombre', { ascending: true }),
       admin.from('fondos_pension').select('id, nombre, codigo').order('nombre', { ascending: true }),
       admin.from('arl').select('id, nombre, codigo').order('nombre', { ascending: true }),
-      admin.from('turnos').select('id, puesto_id, subpuesto_id, empleado_id, fecha, hora_inicio, hora_fin, tipo_turno, estado_turno, empleado:empleado_id(nombre_completo, cedula), puesto:puesto_id(nombre)').order('fecha', { ascending: false }).limit(25),
+      admin.from('turnos').select('id, puesto_id, subpuesto_id, empleado_id, fecha, hora_inicio, hora_fin, tipo_turno, estado_turno').eq('fecha', hoyColombiaStr),
+      admin.from('asignacion_guardas_puesto').select('id, puesto_id, subpuesto_id, empleado_id, activo').eq('activo', true),
       admin.from('turnos_reemplazos').select('id, turno_original_id, empleado_reemplazo_id, motivo, estado, fecha_autorizacion').order('created_at', { ascending: false }).limit(15),
       this.runSql(`SELECT COUNT(*)::int AS total FROM ia_brain.conocimiento_corporativo WHERE activo = true`),
       user?.id
@@ -654,7 +673,204 @@ export class CatorceBrainService {
     const fondosPensionList = fondosPensionRes.data || [];
     const arlList = arlRes.data || [];
     const turnosList = turnosRes.data || [];
+    const asignacionesList = asignacionesRes?.data || [];
     const reemplazosList = turnosReemplazosRes.data || [];
+
+    // Construir índice operativo completo en RAM: todos los puestos, quién está de turno hoy, quién descansa y quién está libre
+    const empById = new Map<number, any>();
+    for (const e of empleados) empById.set(Number(e.id), e);
+    const puestoById = new Map<number, any>();
+    for (const p of puestos) puestoById.set(Number(p.id), p);
+    const subpuestoById = new Map<number, any>();
+    for (const sp of subpuestos) subpuestoById.set(Number(sp.id), sp);
+
+    const onVacationIds = new Set<number>();
+    for (const v of vacaciones) {
+      const fIni = String(v.fecha_inicio || '').slice(0, 10);
+      const fFin = String(v.fecha_fin || '').slice(0, 10);
+      const est = String(v.estado || '').toLowerCase();
+      if (fIni && fFin && fIni <= hoyColombiaStr && fFin >= hoyColombiaStr && est !== 'rechazada' && est !== 'cancelada') {
+        if (v.empleado_id) onVacationIds.add(Number(v.empleado_id));
+      }
+    }
+
+    const rosterPorPuestoMap = new Map<
+      number,
+      {
+        id: number;
+        nombre: string;
+        ciudad: string;
+        enTurnoHoy: Array<{ empleado_id: number; nombre: string; cedula: string; horario: string; tipo_turno: string; subpuesto?: string }>;
+        enDescansoHoy: Array<{ empleado_id: number; nombre: string; cedula: string }>;
+        asignadosFijos: Array<{ empleado_id: number; nombre: string; cedula: string; subpuesto?: string }>;
+      }
+    >();
+    for (const p of puestos) {
+      rosterPorPuestoMap.set(Number(p.id), {
+        id: Number(p.id),
+        nombre: p.nombre,
+        ciudad: p.ciudad || '',
+        enTurnoHoy: [],
+        enDescansoHoy: [],
+        asignadosFijos: [],
+      });
+    }
+
+    const assignedPuestoByEmp = new Map<number, { puesto_id: number; puesto_nombre: string; subpuesto?: string }>();
+    for (const asig of asignacionesList) {
+      const eid = Number(asig.empleado_id);
+      const pid = Number(asig.puesto_id);
+      const emp = empById.get(eid);
+      const pEntry = rosterPorPuestoMap.get(pid);
+      const spName = asig.subpuesto_id ? subpuestoById.get(Number(asig.subpuesto_id))?.nombre : undefined;
+      if (emp && pEntry) {
+        if (!pEntry.asignadosFijos.some((x) => x.empleado_id === eid)) {
+          pEntry.asignadosFijos.push({
+            empleado_id: eid,
+            nombre: emp.nombre_completo,
+            cedula: emp.cedula || '',
+            subpuesto: spName,
+          });
+        }
+        assignedPuestoByEmp.set(eid, { puesto_id: pid, puesto_nombre: pEntry.nombre, subpuesto: spName });
+      }
+    }
+
+    const workingTodayEmpIds = new Set<number>();
+    const restingTodayEmpIds = new Set<number>();
+    const guardasEnTurnoHoy: Array<{
+      empleado_id: number;
+      nombre: string;
+      cedula: string;
+      ciudad: string;
+      puesto_id: number;
+      puesto: string;
+      subpuesto?: string;
+      horario: string;
+      tipo_turno: string;
+    }> = [];
+    const guardasEnDescansoHoy: Array<{
+      empleado_id: number;
+      nombre: string;
+      cedula: string;
+      ciudad: string;
+      puestoHabitual?: string;
+    }> = [];
+
+    for (const t of turnosList) {
+      const est = String(t.estado_turno || '').toLowerCase();
+      if (est === 'cancelado' || est === 'anulado') continue;
+      const eid = Number(t.empleado_id);
+      const pid = Number(t.puesto_id);
+      const emp = empById.get(eid);
+      if (!emp) continue;
+      const pEntry = rosterPorPuestoMap.get(pid);
+      const pName = pEntry?.nombre || puestoById.get(pid)?.nombre || 'Puesto';
+      const spName = t.subpuesto_id ? subpuestoById.get(Number(t.subpuesto_id))?.nombre : undefined;
+      const tipoNorm = String(t.tipo_turno || '').toLowerCase();
+      const isRest = /\b(descanso|libre|permiso|licencia|incapacidad|vacacion)\b/.test(tipoNorm);
+
+      if (isRest) {
+        restingTodayEmpIds.add(eid);
+        if (/\b(descanso|libre)\b/.test(tipoNorm)) {
+          if (pEntry && !pEntry.enDescansoHoy.some((x) => x.empleado_id === eid)) {
+            pEntry.enDescansoHoy.push({ empleado_id: eid, nombre: emp.nombre_completo, cedula: emp.cedula || '' });
+          }
+          if (!guardasEnDescansoHoy.some((x) => x.empleado_id === eid)) {
+            guardasEnDescansoHoy.push({
+              empleado_id: eid,
+              nombre: emp.nombre_completo,
+              cedula: emp.cedula || '',
+              ciudad: emp.ciudad || '',
+              puestoHabitual: pName,
+            });
+          }
+        }
+      } else {
+        workingTodayEmpIds.add(eid);
+        const hIni = String(t.hora_inicio || '').slice(0, 5);
+        const hFin = String(t.hora_fin || '').slice(0, 5);
+        const horario = hIni && hFin ? `${hIni}-${hFin}` : hIni || 'Jornada activa';
+        if (pEntry) {
+          pEntry.enTurnoHoy.push({
+            empleado_id: eid,
+            nombre: emp.nombre_completo,
+            cedula: emp.cedula || '',
+            horario,
+            tipo_turno: t.tipo_turno || 'Turno',
+            subpuesto: spName,
+          });
+        }
+        guardasEnTurnoHoy.push({
+          empleado_id: eid,
+          nombre: emp.nombre_completo,
+          cedula: emp.cedula || '',
+          ciudad: emp.ciudad || '',
+          puesto_id: pid,
+          puesto: pName,
+          subpuesto: spName,
+          horario,
+          tipo_turno: t.tipo_turno || 'Turno',
+        });
+      }
+    }
+
+    const guardasSinAsignacion: Array<{ empleado_id: number; nombre: string; cedula: string; ciudad: string; rol: string }> = [];
+    for (const e of empleados) {
+      const eid = Number(e.id);
+      if (workingTodayEmpIds.has(eid) || onVacationIds.has(eid)) continue;
+      const rolNorm = String(e.rol || '').toLowerCase();
+      const isOperationalGuard =
+        !rolNorm || /\b(vigilante|guarda|escolta|supervisor|operador|radio|relevo|portero|rondero)\b/.test(rolNorm);
+      const hasAssignment = Boolean(e.asignado) || assignedPuestoByEmp.has(eid);
+      if (isOperationalGuard && !hasAssignment) {
+        guardasSinAsignacion.push({
+          empleado_id: eid,
+          nombre: e.nombre_completo,
+          cedula: e.cedula || '',
+          ciudad: e.ciudad || '',
+          rol: e.rol || 'Vigilante',
+        });
+      }
+    }
+
+    const seenAvail = new Set<number>();
+    const guardasDisponiblesHoy: Array<{
+      empleado_id: number;
+      nombre: string;
+      cedula: string;
+      ciudad: string;
+      motivo: string;
+      puestoHabitual?: string;
+    }> = [];
+    for (const g of guardasSinAsignacion) {
+      if (seenAvail.has(g.empleado_id)) continue;
+      seenAvail.add(g.empleado_id);
+      guardasDisponiblesHoy.push({
+        empleado_id: g.empleado_id,
+        nombre: g.nombre,
+        cedula: g.cedula,
+        ciudad: g.ciudad,
+        motivo: 'Libre sin puesto asignado',
+      });
+    }
+    for (const g of guardasEnDescansoHoy) {
+      if (seenAvail.has(g.empleado_id) || workingTodayEmpIds.has(g.empleado_id) || onVacationIds.has(g.empleado_id)) continue;
+      seenAvail.add(g.empleado_id);
+      guardasDisponiblesHoy.push({
+        empleado_id: g.empleado_id,
+        nombre: g.nombre,
+        cedula: g.cedula,
+        ciudad: g.ciudad,
+        motivo: 'En descanso hoy',
+        puestoHabitual: g.puestoHabitual,
+      });
+    }
+
+    const rosterPorPuesto = Array.from(rosterPorPuestoMap.values());
+    const puestosSinCoberturaHoy = rosterPorPuesto
+      .filter((p) => p.enTurnoHoy.length === 0 && p.asignadosFijos.length === 0)
+      .map((p) => ({ id: p.id, nombre: p.nombre, ciudad: p.ciudad }));
 
     const camaras = dispositivos.filter((d: any) =>
       String(d.configuracion_tecnica?.tipo || '').toLowerCase().includes('camara'),
@@ -712,6 +928,11 @@ export class CatorceBrainService {
         fondosPensionRegistrados: fondosPensionList.length,
         arlRegistradas: arlList.length,
         turnosRegistrados: turnosList.length,
+        guardasEnTurnoHoy: guardasEnTurnoHoy.length,
+        guardasEnDescansoHoy: guardasEnDescansoHoy.length,
+        guardasLibresSinPuesto: guardasSinAsignacion.length,
+        guardasDisponiblesHoy: guardasDisponiblesHoy.length,
+        puestosSinCoberturaHoy: puestosSinCoberturaHoy.length,
         reemplazosPendientes: reemplazosList.filter((r: any) => r.estado === 'pendiente').length,
       },
       resumenPorCiudad: {
@@ -749,14 +970,24 @@ export class CatorceBrainService {
         eps: epsList,
         fondosPension: fondosPensionList,
         arl: arlList,
-        turnosRecientes: turnosList.slice(0, 15),
+        turnosRecientes: guardasEnTurnoHoy.slice(0, 30),
         reemplazosRecientes: reemplazosList.slice(0, 10),
+        rosterOperativo: {
+          fechaHoy: hoyColombiaStr,
+          porPuesto: rosterPorPuesto,
+          guardasEnTurnoHoy,
+          guardasEnDescansoHoy,
+          guardasSinAsignacion,
+          guardasDisponiblesHoy,
+          puestosSinCoberturaHoy,
+        },
       },
       subAgents: this.subAgents,
       auditoriaReciente: recentAuditsRes || [],
     };
-    if (!dispositivosResSafe.error && dispositivos.length > 0) {
-      this.telemetryCache = { data: telemetryResult, expiresAt: Date.now() + 120_000 };
+    if (!puestosRes.error && !empleadosRes.error) {
+      const ttlMs = dispositivosResSafe.error ? 15_000 : 90_000;
+      this.telemetryCache = { data: telemetryResult, expiresAt: Date.now() + ttlMs };
     }
     return telemetryResult;
   }
@@ -775,8 +1006,11 @@ export class CatorceBrainService {
   }
 
   private cosineSimilarity(a: number[], b: number[]): number {
-    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length || a.length < 8) return 0;
-    const len = a.length;
+    if (!Array.isArray(a) || !Array.isArray(b)) return 0;
+    const bothTruncated128 = (a.length === 128 && b.length >= 128) || (b.length === 128 && a.length >= 128);
+    if (a.length !== b.length && !bothTruncated128) return 0;
+    const len = Math.min(a.length, b.length);
+    if (len < 8) return 0;
     let dot = 0;
     let na = 0;
     let nb = 0;
@@ -844,7 +1078,7 @@ export class CatorceBrainService {
   /**
    * 🔎 Búsqueda híbrida (semántica vectorial + palabras clave) en el Segundo Cerebro PROLISEG LTDA
    */
-  public async searchCorporateBrain(query: string): Promise<any[]> {
+  public async searchCorporateBrain(query: string, allowRemoteSemantic: boolean = false): Promise<any[]> {
     const clean = (query || '').trim();
     if (!clean) return [];
 
@@ -918,10 +1152,10 @@ export class CatorceBrainService {
       });
       const maxKw = kwScored.reduce((mx, x) => Math.max(mx, x.kwScore), 0);
 
-      // 2. Solo pedir embedding remoto si no hubo coincidencias claras por keywords (< 2) en consultas descriptivas
+      // 2. Solo pedir embedding remoto cuando se solicita búsqueda semántica explícita de manuales/protocolos (ahorra 400-900ms en consultas operativas)
       const hasVectorizedDocs = this.corporateDbDocsCache.docs.some((d) => d.embeddingVec?.length >= 16);
       const queryVec =
-        hasVectorizedDocs && maxKw < 2 && clean.length >= 16
+        allowRemoteSemantic && hasVectorizedDocs && maxKw < 2 && clean.length >= 16
           ? await this.getQueryEmbeddingFast(clean)
           : [];
 
@@ -3075,21 +3309,26 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
   ): {
     contextHintText: string;
     resolvedPuesto?: { id: number; nombre: string };
+    explicitPuesto?: { id: number; nombre: string };
     resolvedDevice?: { id: any; nombre: string; ip?: string; puesto?: string };
     resolvedCliente?: { id: number; nombre_empresa: string };
+    resolvedEmpleado?: { id: number; nombre_completo: string; cedula?: string };
+    explicitEmpleado?: { id: number; nombre_completo: string; cedula?: string };
   } {
     const qClean = stripAccentsLower(userQuery);
-    const stopRegex = /\b(catorce|14|oye|hola|por|favor|abre|abrir|cierra|cerrar|reiniciar|reinicia|puerta|puertas|acceso|puesto|puestos|edificio|conjunto|sede|cliente|clientes|contrato|minuta|novedad|pon|ponle|dar|agregar|agrega|anotar|hacer|generar|reportar|registra|dime|cual|como|esta|ese|esa|eso|ahi|alli|el|la|los|las|de|del|al|para|en|a|un|una|su|sus|lo|me|te)\b/gi;
+    const stopRegex = /\b(catorce|14|oye|hola|por|favor|abre|abrir|cierra|cerrar|reiniciar|reinicia|puerta|puertas|acceso|puesto|puestos|edificio|conjunto|sede|torre|unidad|cliente|clientes|contrato|minuta|novedad|pon|ponle|dar|agregar|agrega|anotar|hacer|generar|reportar|registra|dime|cual|cuales|quien|quienes|donde|tiene|turno|turnos|cuida|cuidan|guarda|guardas|vigilante|vigilantes|empleado|empleados|personal|trabaja|asignado|asignados|hoy|ahora|como|esta|estan|hay|ese|esa|eso|ahi|alli|alla|el|la|los|las|de|del|al|para|en|a|un|una|su|sus|lo|me|te|que)\b/gi;
     const entityFragment = qClean.replace(stopRegex, ' ').replace(/\s+/g, ' ').trim();
 
     const puestos: any[] = telemetry?.detalles?.puestos || [];
     const devices: any[] = telemetry?.detalles?.controlesAcceso || [];
     const clientes: any[] = telemetry?.detalles?.clientes || [];
+    const empleados: any[] = telemetry?.detalles?.empleados || [];
     const puestoNameById = new Map<number, string>(puestos.map((p: any) => [Number(p.id), String(p.nombre || '')]));
 
     let resolvedPuesto: { id: number; nombre: string } | undefined;
     let resolvedDevice: { id: any; nombre: string; ip?: string; puesto?: string } | undefined;
     let resolvedCliente: { id: number; nombre_empresa: string } | undefined;
+    let resolvedEmpleado: { id: number; nombre_completo: string; cedula?: string } | undefined;
 
     if (entityFragment.length >= 3) {
       const bestPuesto = puestos
@@ -3118,13 +3357,26 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
       if (bestCli) {
         resolvedCliente = { id: Number(bestCli.c.id), nombre_empresa: bestCli.c.nombre_empresa };
       }
+
+      const bestEmp = empleados
+        .map((e: any) => ({ e, score: fuzzyScoreText(entityFragment, `${e.nombre_completo || ''} ${e.cedula || ''}`) }))
+        .filter((x) => x.score >= 7.5)
+        .sort((a, b) => b.score - a.score)[0];
+      if (bestEmp) {
+        resolvedEmpleado = {
+          id: Number(bestEmp.e.id),
+          nombre_completo: bestEmp.e.nombre_completo,
+          cedula: bestEmp.e.cedula,
+        };
+      }
     }
 
-    if (resolvedPuesto || resolvedDevice || resolvedCliente) {
+    if (resolvedPuesto || resolvedDevice || resolvedCliente || resolvedEmpleado) {
       this.updateSessionEntityContext(user, {
         ...(resolvedPuesto ? { lastPuesto: resolvedPuesto } : {}),
         ...(resolvedDevice ? { lastDevice: resolvedDevice } : {}),
         ...(resolvedCliente ? { lastCliente: resolvedCliente } : {}),
+        ...(resolvedEmpleado ? { lastEmpleado: resolvedEmpleado } : {}),
       });
     }
 
@@ -3132,7 +3384,7 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
     const activePuesto = resolvedPuesto || sessionCtx?.lastPuesto;
     const activeDevice = resolvedDevice || sessionCtx?.lastDevice;
     const activeCliente = resolvedCliente || sessionCtx?.lastCliente;
-    const activeEmp = sessionCtx?.lastEmpleado;
+    const activeEmp = resolvedEmpleado || sessionCtx?.lastEmpleado;
 
     const hintParts: string[] = [];
     if (resolvedPuesto) hintParts.push(`Puesto detectado="${resolvedPuesto.nombre}" (id=${resolvedPuesto.id})`);
@@ -3144,13 +3396,17 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
     if (resolvedCliente) hintParts.push(`Cliente detectado="${resolvedCliente.nombre_empresa}" (id=${resolvedCliente.id})`);
     else if (activeCliente) hintParts.push(`Cliente en contexto previo="${activeCliente.nombre_empresa}" (id=${activeCliente.id})`);
 
-    if (activeEmp) hintParts.push(`Empleado en contexto previo="${activeEmp.nombre_completo}" (id=${activeEmp.id})`);
+    if (resolvedEmpleado) hintParts.push(`Empleado detectado="${resolvedEmpleado.nombre_completo}" (id=${resolvedEmpleado.id})`);
+    else if (activeEmp) hintParts.push(`Empleado en contexto previo="${activeEmp.nombre_completo}" (id=${activeEmp.id})`);
 
     return {
       contextHintText: hintParts.length > 0 ? hintParts.join(' | ') : '',
       resolvedPuesto: activePuesto,
+      explicitPuesto: resolvedPuesto,
       resolvedDevice: activeDevice,
       resolvedCliente: activeCliente,
+      resolvedEmpleado: activeEmp,
+      explicitEmpleado: resolvedEmpleado,
     };
   }
 

@@ -503,7 +503,7 @@ export class CatorceToolsService {
 
       case 'buscar_segundo_cerebro': {
         const query = String(args?.query || ctx.userQuery).trim();
-        const matches = await this.catorceBrain.searchCorporateBrain(query);
+        const matches = await this.catorceBrain.searchCorporateBrain(query, true);
         ctx.activatedNodes.push('brain');
         ctx.toolsUsed.push('CATORCE-BRAIN:searchCorporateBrain');
         return {
