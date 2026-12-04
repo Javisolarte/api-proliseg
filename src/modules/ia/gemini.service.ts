@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { FunctionDeclaration, GoogleGenerativeAI, Part } from '@google/generative-ai';
+import { Content, FunctionDeclaration, GoogleGenerativeAI, Part } from '@google/generative-ai';
 import axios from 'axios';
 
 interface ApiKeyStatus {
@@ -470,7 +470,7 @@ export class GeminiService {
 
   private isModelOverloadedOrMissingError(err: any): boolean {
     const msg = String(err?.message || err || '').toLowerCase();
-    const status = err?.status;
+    const status = err?.status || err?.response?.status;
     return (
       status === 503 ||
       status === 404 ||
@@ -665,60 +665,105 @@ export class GeminiService {
       if (modelName.includes('gemini-2.5')) {
         genConfig.thinkingConfig = { thinkingBudget: 0 };
       }
-      return await this.executeWithRetry(async (genAI) => {
-        const model = genAI.getGenerativeModel(
+      return await this.executeWithRetry(async () => {
+        const apiKey = this.getCurrentApiKey().key;
+        const normalizedModel = modelName.startsWith('models/') ? modelName : `models/${modelName}`;
+        const contents: any[] = [
           {
-            model: modelName,
-            ...(params.systemInstruction ? { systemInstruction: params.systemInstruction } : {}),
-            tools: [{ functionDeclarations: params.functionDeclarations }],
-            generationConfig: genConfig,
+            role: 'user',
+            parts: [{ text: params.prompt }],
           },
-          { timeout: Math.max(params.timeoutMs ?? 14000, 14000) },
-        );
-
-        const chat = model.startChat();
-        let nextMessage: string | Array<string | Part> = params.prompt;
+        ];
         let totalText = '';
         let toolCallsCount = 0;
+        const reqTimeout = Math.max(params.timeoutMs ?? 12000, 10000);
 
         for (let step = 0; step < maxIter; step++) {
-          let calls: Array<{ name: string; args: object }> | undefined;
-          let stepText = '';
+          const requestBody: Record<string, any> = {
+            contents,
+            ...(params.systemInstruction
+              ? { systemInstruction: { parts: [{ text: params.systemInstruction }] } }
+              : {}),
+            ...(params.functionDeclarations?.length
+              ? { tools: [{ functionDeclarations: params.functionDeclarations }] }
+              : {}),
+            generationConfig: genConfig,
+          };
 
-          if (params.onDelta) {
-            const streamRes = await chat.sendMessageStream(nextMessage);
-            for await (const chunk of streamRes.stream) {
-              let chunkText = '';
-              try {
-                chunkText = chunk.text();
-              } catch {}
-              if (chunkText) {
-                stepText += chunkText;
-                params.onDelta(chunkText);
+          // Llamada REST directa para preservar intacto `thoughtSignature` en partes `functionCall` de Gemini 2.5/3
+          let rawCandidateContent: any = null;
+          let stepText = '';
+          let calls: Array<{ name: string; args: Record<string, any> }> = [];
+
+          if (params.onDelta && step > 0) {
+            const sseUrl = `https://generativelanguage.googleapis.com/v1beta/${normalizedModel}:streamGenerateContent?alt=sse&key=${apiKey}`;
+            const streamResp = await axios.post(sseUrl, requestBody, {
+              timeout: reqTimeout,
+              responseType: 'stream',
+            });
+            const collectedParts: any[] = [];
+            let sseBuf = '';
+            for await (const chunk of streamResp.data) {
+              sseBuf += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+              let idx = sseBuf.indexOf('\n');
+              while (idx !== -1) {
+                const line = sseBuf.slice(0, idx).trim();
+                sseBuf = sseBuf.slice(idx + 1);
+                idx = sseBuf.indexOf('\n');
+                if (!line.startsWith('data:')) continue;
+                const payloadStr = line.slice(5).trim();
+                if (!payloadStr || payloadStr === '[DONE]') continue;
+                try {
+                  const evt = JSON.parse(payloadStr);
+                  const parts = evt?.candidates?.[0]?.content?.parts || [];
+                  for (const p of parts) {
+                    collectedParts.push(p);
+                    if (typeof p.text === 'string' && p.text.length > 0 && !p.thought) {
+                      stepText += p.text;
+                      params.onDelta(p.text);
+                    }
+                    if (p.functionCall) {
+                      calls.push({ name: p.functionCall.name, args: p.functionCall.args || {} });
+                    }
+                  }
+                } catch {}
               }
             }
-            const finalResp = await streamRes.response;
-            calls = finalResp.functionCalls();
-            if (!stepText) {
-              try {
-                stepText = finalResp.text() || '';
-              } catch {}
-            }
+            rawCandidateContent = { role: 'model', parts: collectedParts };
           } else {
-            const res = await chat.sendMessage(nextMessage);
-            calls = res.response.functionCalls();
-            try {
-              stepText = res.response.text() || '';
-            } catch {}
+            const url = `https://generativelanguage.googleapis.com/v1beta/${normalizedModel}:generateContent?key=${apiKey}`;
+            const resp = await axios.post(url, requestBody, { timeout: reqTimeout });
+            rawCandidateContent = resp.data?.candidates?.[0]?.content;
+            const parts: any[] = rawCandidateContent?.parts || [];
+            for (const p of parts) {
+              if (typeof p.text === 'string' && p.text.length > 0 && !p.thought) {
+                stepText += p.text;
+              }
+              if (p.functionCall) {
+                calls.push({ name: p.functionCall.name, args: p.functionCall.args || {} });
+              }
+            }
+            if (stepText && calls.length === 0 && params.onDelta) {
+              params.onDelta(stepText);
+            }
           }
 
           if (stepText) {
             totalText = totalText ? `${totalText}\n${stepText}`.trim() : stepText;
           }
 
-          if (!calls || calls.length === 0) {
+          if (calls.length === 0) {
             return { text: totalText.trim(), toolCallsCount };
           }
+
+          contents.push(
+            rawCandidateContent && Array.isArray(rawCandidateContent.parts) && rawCandidateContent.parts.length > 0
+              ? { role: 'model', parts: rawCandidateContent.parts }
+              : {
+                  role: 'model',
+                  parts: calls.map((c) => ({ functionCall: { name: c.name, args: c.args } })),
+                },
+          );
 
           toolCallsCount += calls.length;
           const toolResults = await Promise.all(
@@ -726,7 +771,7 @@ export class GeminiService {
               params.onToolStart?.(call.name);
               let output: Record<string, any>;
               try {
-                output = await params.executeTool(call.name, (call.args as Record<string, any>) || {});
+                output = await params.executeTool(call.name, call.args || {});
               } catch (err: any) {
                 output = { ok: false, error: err?.message || 'Error ejecutando herramienta' };
               }
@@ -735,11 +780,14 @@ export class GeminiService {
                   name: call.name,
                   response: output,
                 },
-              } as Part;
+              };
             }),
           );
 
-          nextMessage = toolResults;
+          contents.push({
+            role: 'user',
+            parts: toolResults,
+          });
         }
 
         return { text: totalText.trim(), toolCallsCount };

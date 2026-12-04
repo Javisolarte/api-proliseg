@@ -1,8 +1,15 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import * as dns from 'dns';
+import * as net from 'net';
 
 import { LocalStorageClient } from '../common/storage/local-storage-client';
+
+try {
+  dns.setDefaultResultOrder?.('ipv4first');
+  (net as any).setDefaultAutoSelectFamilyAttemptTimeout?.(400);
+} catch {}
 
 @Injectable()
 export class SupabaseService implements OnModuleInit {

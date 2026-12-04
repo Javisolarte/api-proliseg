@@ -6,7 +6,7 @@ TABLAS Y SERVICIOS EN PROLICONTROL (public):
 
 - Turnos y Asignaciones: turnos (id, puesto_id, subpuesto_id, empleado_id, fecha, hora_inicio, hora_fin, tipo_turno, estado_turno), asignacion_guardas_puesto (id, puesto_id, subpuesto_id, empleado_id, fecha_asignacion, activo), turnos_reemplazos, turnos_configuracion, conceptos_turno
 
-- Puestos y Sedes: puestos_trabajo (id, cliente_id, nombre, ciudad, direccion, activo, contrato_id), subpuestos_trabajo (id, puesto_id, nombre, guardas_activos, activo), sedes, ubicaciones
+- Puestos y Sedes: puestos_trabajo (id, nombre, ciudad, direccion, activo, contrato_id -- OJO: NO tiene cliente_id; se une a clientes vía contratos.cliente_id), subpuestos_trabajo (id, puesto_id, nombre, guardas_activos, activo), sedes, ubicaciones
 
 - Talento Humano y Disciplinario: empleados (id, nombre_completo, cedula, fecha_nacimiento, telefono, correo, ciudad, rol, activo, asignado, salario_base, eps_id, arl_id, fondo_pension_id, rh), contratos_personal, salarios, aspirantes, aspirantes_intentos_prueba, memorandos, memorandos_empleados, capacitaciones, empleado_capacitaciones, vacaciones, eps, fondos_pension, arl, tipos_curso_vigilancia, tipos_vigilante, verificacion_referencias, consentimientos_empleado
 
@@ -5757,14 +5757,14 @@ Devuelve UN SOLO JSON valido con esta estructura exacta (sin markdown ni emojis)
         );
       }
 
-      // 0C. ¿Dónde está de turno / en qué puesto está un guarda específico hoy?
+      // 0C. ¿Dónde está de turno / en qué puesto está un guarda específico hoy? (no activar si preguntan "quien esta de turno en <puesto>")
+      const asksPersonLocation =
+        /\b(donde esta|en que puesto|que puesto tiene|que turno tiene|trabaja hoy)\b/i.test(qNorm) &&
+        !/\b(quien|quienes)\b/i.test(qNorm);
       const targetEmp =
         entityCtx.explicitEmpleado ||
         (/\b(el|ella|ese guarda|ese empleado|ese vigilante)\b/i.test(qNorm) ? entityCtx.resolvedEmpleado : undefined);
-      if (
-        targetEmp &&
-        /\b(donde esta|en que puesto|que puesto tiene|que turno tiene|esta de turno|trabaja hoy)\b/i.test(qNorm)
-      ) {
+      if (targetEmp && asksPersonLocation) {
         const empId = Number(targetEmp.id);
         const empName = targetEmp.nombre_completo;
         const shift = (roster.guardasEnTurnoHoy || []).find((g: any) => Number(g.empleado_id) === empId);
@@ -5804,9 +5804,13 @@ Devuelve UN SOLO JSON valido con esta estructura exacta (sin markdown ni emojis)
         );
       }
 
-      // 0D. ¿Quién está de turno / asignado en un puesto específico hoy?
+      // 0D. ¿Quién está de turno / asignado en un puesto específico hoy? (solo cuando no es conteo general "cuantos empleados hay en <ciudad>")
+      const isGeneralCountQuery = /\b(cuantos|cuantas|total|cantidad|numero)\b/i.test(qNorm) && !/\b(turno|turnos|cuida|cubre)\b/i.test(qNorm);
+      const isAdviceOrHowTo = /\b(consejo|consejos|recomendacion|como hacer|explica|protocolo)\b/i.test(qNorm);
       const isAnaphoricPuesto = /\b(ahi|alli|alla|ese puesto|en ese puesto|ese edificio|en ese edificio)\b/i.test(qNorm);
-      const targetPuesto = entityCtx.explicitPuesto || (isAnaphoricPuesto ? entityCtx.resolvedPuesto : undefined);
+      const targetPuesto = !isGeneralCountQuery && !isAdviceOrHowTo
+        ? (entityCtx.explicitPuesto || (isAnaphoricPuesto ? entityCtx.resolvedPuesto : undefined))
+        : undefined;
       if (
         targetPuesto &&
         /\b(quien|quienes|guarda|guardas|vigilante|vigilantes|personal|turno|turnos|cuida|cuidan|cubriendo|cubre|asignado|asignados|esta en|estan en|hay en)\b/i.test(

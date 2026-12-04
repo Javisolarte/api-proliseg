@@ -572,6 +572,13 @@ export class CatorceBrainService {
     const admin = this.supabase.getSupabaseAdminClient();
     const hoyColombiaStr = new Date(Date.now() - 5 * 3600_000).toISOString().slice(0, 10);
 
+    const retryIfErr = async <T>(fn: () => PromiseLike<{ data: T | null; error: any }>): Promise<{ data: T | null; error: any }> => {
+      const first = await fn();
+      if (!first?.error) return first;
+      await new Promise((r) => setTimeout(r, 120));
+      return await fn();
+    };
+
     const [
       puestosRes,
       subpuestosRes,
@@ -579,32 +586,36 @@ export class CatorceBrainService {
       clientesRes,
       contratosRes,
       dispositivosRes,
+      turnosRes,
+      asignacionesRes,
       vacacionesRes,
+    ] = await Promise.all([
+      retryIfErr(() => admin.from('puestos_trabajo').select('id, nombre, ciudad, direccion, activo, contrato_id').eq('activo', true)),
+      retryIfErr(() => admin.from('subpuestos_trabajo').select('id, nombre, puesto_id, guardas_activos, activo').eq('activo', true)),
+      retryIfErr(() => admin.from('empleados').select('id, nombre_completo, cedula, ciudad, rol, activo, asignado, fecha_nacimiento, eps_id, fondo_pension_id, arl_id').eq('activo', true)),
+      retryIfErr(() => admin.from('clientes').select('id, nombre_empresa, nit, telefono, contacto, activo').eq('activo', true)),
+      retryIfErr(() => admin.from('contratos').select('id, cliente_id, valor, guardas_activos, fecha_inicio, fecha_fin, estado').eq('estado', true)),
+      retryIfErr(() => admin.from('dispositivos_iot').select('id, nombre_identificador, ip_direccion, estado, puesto_id, apertura_desde_app, configuracion_tecnica')),
+      retryIfErr(() => admin.from('turnos').select('id, puesto_id, subpuesto_id, empleado_id, fecha, hora_inicio, hora_fin, tipo_turno, estado_turno').eq('fecha', hoyColombiaStr)),
+      retryIfErr(() => admin.from('asignacion_guardas_puesto').select('id, puesto_id, subpuesto_id, empleado_id, activo').eq('activo', true)),
+      admin.from('vacaciones').select('*, empleado:empleado_id(id, nombre_completo, cedula)').order('fecha_inicio', { ascending: false }).limit(25),
+    ]);
+
+    const [
       minutasHoyRes,
       epsRes,
       fondosPensionRes,
       arlRes,
-      turnosRes,
-      asignacionesRes,
       turnosReemplazosRes,
       brainDocsCount,
       userMemoryRes,
       recentAuditsRes,
       empContratosRes,
     ] = await Promise.all([
-      admin.from('puestos_trabajo').select('id, nombre, ciudad, direccion, activo, contrato_id, cliente_id').eq('activo', true),
-      admin.from('subpuestos_trabajo').select('id, nombre, puesto_id, guardas_activos, activo').eq('activo', true),
-      admin.from('empleados').select('id, nombre_completo, cedula, ciudad, rol, activo, asignado, fecha_nacimiento, eps_id, fondo_pension_id, arl_id').eq('activo', true),
-      admin.from('clientes').select('id, nombre_empresa, nit, telefono, contacto, activo').eq('activo', true),
-      admin.from('contratos').select('id, cliente_id, valor, guardas_activos, fecha_inicio, fecha_fin, estado').eq('estado', true),
-      admin.from('dispositivos_iot').select('id, nombre_identificador, ip_direccion, estado, puesto_id, apertura_desde_app, configuracion_tecnica'),
-      admin.from('vacaciones').select('*, empleado:empleado_id(id, nombre_completo, cedula)').order('fecha_inicio', { ascending: false }).limit(25),
       admin.from('minutas').select('id, titulo, contenido, tipo_novedad, nivel_riesgo, fecha, hora, puesto_id, created_at').order('created_at', { ascending: false }).limit(15),
       admin.from('eps').select('id, nombre, codigo').order('nombre', { ascending: true }),
       admin.from('fondos_pension').select('id, nombre, codigo').order('nombre', { ascending: true }),
       admin.from('arl').select('id, nombre, codigo').order('nombre', { ascending: true }),
-      admin.from('turnos').select('id, puesto_id, subpuesto_id, empleado_id, fecha, hora_inicio, hora_fin, tipo_turno, estado_turno').eq('fecha', hoyColombiaStr),
-      admin.from('asignacion_guardas_puesto').select('id, puesto_id, subpuesto_id, empleado_id, activo').eq('activo', true),
       admin.from('turnos_reemplazos').select('id, turno_original_id, empleado_reemplazo_id, motivo, estado, fecha_autorizacion').order('created_at', { ascending: false }).limit(15),
       this.runSql(`SELECT COUNT(*)::int AS total FROM ia_brain.conocimiento_corporativo WHERE activo = true`),
       user?.id
@@ -940,7 +951,16 @@ export class CatorceBrainService {
         puestosPorCiudad,
       },
       detalles: {
-        puestos: puestos.map((p: any) => ({ id: p.id, nombre: p.nombre, ciudad: p.ciudad, cliente_id: p.cliente_id })),
+        puestos: puestos.map((p: any) => {
+          const con = contratos.find((c: any) => Number(c.id) === Number(p.contrato_id));
+          return {
+            id: p.id,
+            nombre: p.nombre,
+            ciudad: p.ciudad,
+            contrato_id: p.contrato_id,
+            cliente_id: con?.cliente_id || null,
+          };
+        }),
         empleados: empleados.map((e: any) => ({
           id: e.id,
           nombre_completo: e.nombre_completo,
@@ -2686,7 +2706,6 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
       armas: params.armas ?? false,
       created_at: new Date().toISOString(),
     };
-    if (clienteId) puestoPayload.cliente_id = clienteId;
     if (contratoId) puestoPayload.contrato_id = contratoId;
 
     this.invalidateTelemetryCache();
@@ -3316,7 +3335,7 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
     explicitEmpleado?: { id: number; nombre_completo: string; cedula?: string };
   } {
     const qClean = stripAccentsLower(userQuery);
-    const stopRegex = /\b(catorce|14|oye|hola|por|favor|abre|abrir|cierra|cerrar|reiniciar|reinicia|puerta|puertas|acceso|puesto|puestos|edificio|conjunto|sede|torre|unidad|cliente|clientes|contrato|minuta|novedad|pon|ponle|dar|agregar|agrega|anotar|hacer|generar|reportar|registra|dime|cual|cuales|quien|quienes|donde|tiene|turno|turnos|cuida|cuidan|guarda|guardas|vigilante|vigilantes|empleado|empleados|personal|trabaja|asignado|asignados|hoy|ahora|como|esta|estan|hay|ese|esa|eso|ahi|alli|alla|el|la|los|las|de|del|al|para|en|a|un|una|su|sus|lo|me|te|que)\b/gi;
+    const stopRegex = /\b(catorce|14|oye|hola|por|favor|abre|abrir|cierra|cerrar|reiniciar|reinicia|puerta|puertas|acceso|puesto|puestos|edificio|conjunto|condominio|centro|comercial|clinica|bodega|urbanizacion|parqueadero|colegio|universidad|planta|sede|torre|unidad|cliente|clientes|contrato|minuta|novedad|pon|ponle|dar|dame|agregar|agrega|anotar|hacer|generar|reportar|registra|dime|cual|cuales|quien|quienes|donde|cuantos|cuantas|total|cantidad|numero|tiene|turno|turnos|cuida|cuidan|guarda|guardas|vigilante|vigilantes|vigilancia|empleado|empleados|colaborador|colaboradores|personal|activo|activos|activa|activas|libre|libres|disponible|disponibles|descanso|entrega|consejo|consejos|corto|cortos|breve|trabaja|asignado|asignados|hoy|ahora|pasto|cali|ipiales|popayan|bogota|tuquerres|tumaco|villavicencio|como|esta|estan|hay|tenemos|ese|esa|eso|ahi|alli|alla|el|la|los|las|de|del|al|para|en|a|un|una|dos|tres|su|sus|lo|me|te|que)\b/gi;
     const entityFragment = qClean.replace(stopRegex, ' ').replace(/\s+/g, ' ').trim();
 
     const puestos: any[] = telemetry?.detalles?.puestos || [];
@@ -3332,7 +3351,7 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
 
     if (entityFragment.length >= 3) {
       const bestPuesto = puestos
-        .map((p: any) => ({ p, score: fuzzyScoreText(entityFragment, `${p.nombre || ''} ${p.ciudad || ''}`) }))
+        .map((p: any) => ({ p, score: fuzzyScoreText(entityFragment, String(p.nombre || '')) }))
         .filter((x) => x.score >= 7.2)
         .sort((a, b) => b.score - a.score)[0];
       if (bestPuesto) {
@@ -3344,7 +3363,7 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
           const pName = puestoNameById.get(Number(d.puesto_id)) || '';
           return { d, pName, score: fuzzyScoreText(entityFragment, `${d.nombre || ''} ${pName} ${d.ip || ''}`) };
         })
-        .filter((x) => x.score >= 7.2)
+        .filter((x) => x.score >= 7.8)
         .sort((a, b) => b.score - a.score)[0];
       if (bestDev) {
         resolvedDevice = { id: bestDev.d.id, nombre: bestDev.d.nombre, ip: bestDev.d.ip, puesto: bestDev.pName };
@@ -3352,7 +3371,7 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
 
       const bestCli = clientes
         .map((c: any) => ({ c, score: fuzzyScoreText(entityFragment, `${c.nombre_empresa || ''} ${c.nit || ''}`) }))
-        .filter((x) => x.score >= 7.2)
+        .filter((x) => x.score >= 7.8)
         .sort((a, b) => b.score - a.score)[0];
       if (bestCli) {
         resolvedCliente = { id: Number(bestCli.c.id), nombre_empresa: bestCli.c.nombre_empresa };
@@ -3360,7 +3379,7 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
 
       const bestEmp = empleados
         .map((e: any) => ({ e, score: fuzzyScoreText(entityFragment, `${e.nombre_completo || ''} ${e.cedula || ''}`) }))
-        .filter((x) => x.score >= 7.5)
+        .filter((x) => x.score >= 8.2 && (!bestPuesto || x.score > bestPuesto.score))
         .sort((a, b) => b.score - a.score)[0];
       if (bestEmp) {
         resolvedEmpleado = {
@@ -3639,10 +3658,10 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
         }
       }
 
-      // 2. Si no hubo coincidencia en clientes, buscar en puestos de trabajo
+      // 2. Si no hubo coincidencia en clientes, buscar en puestos de trabajo (vinculados a cliente vía contrato_id)
       const { data: allPuestos } = await admin
         .from('puestos_trabajo')
-        .select('id, nombre, contrato_id, cliente_id, cliente:clientes(id, nombre_empresa, nit, contacto, telefono)')
+        .select('id, nombre, contrato_id')
         .eq('activo', true);
 
       if (allPuestos && allPuestos.length > 0) {
@@ -3657,6 +3676,7 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
         if (scoredPuestos.length > 0) {
           const topPuesto = scoredPuestos[0];
           let cData: any = null;
+          let cliData: any = null;
 
           if (topPuesto.contrato_id) {
             const res = await admin
@@ -3665,20 +3685,20 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
               .eq('id', topPuesto.contrato_id)
               .limit(1);
             cData = res.data?.[0];
-          } else if (topPuesto.cliente_id) {
-            const res = await admin
-              .from('contratos')
-              .select('id, cliente_id, valor, guardas_activos, fecha_inicio, fecha_fin, estado')
-              .eq('cliente_id', topPuesto.cliente_id)
-              .order('estado', { ascending: false })
-              .limit(1);
-            cData = res.data?.[0];
+            if (cData?.cliente_id) {
+              const cliRes = await admin
+                .from('clientes')
+                .select('id, nombre_empresa, nit, contacto, telefono')
+                .eq('id', cData.cliente_id)
+                .limit(1);
+              cliData = cliRes.data?.[0] || null;
+            }
           }
 
           if (cData) {
             return {
               ...cData,
-              cliente: topPuesto.cliente,
+              cliente: cliData,
               puesto: topPuesto,
               matchScore: topPuesto.score,
             };
@@ -4267,15 +4287,24 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
 
     const { data: enrichedArr } = await admin
       .from('puestos_trabajo')
-      .select('id, nombre, ciudad, cliente_id, contrato_id, cliente:clientes(id, nombre_empresa, nit)')
+      .select('id, nombre, ciudad, contrato_id')
       .eq('id', matchedPuesto.id)
       .limit(1);
     const targetPuesto: any = enrichedArr?.[0] || matchedPuesto;
 
     const puestoId = targetPuesto.id;
     const puestoNombre = targetPuesto.nombre;
-    const clienteData = Array.isArray(targetPuesto.cliente) ? targetPuesto.cliente[0] : targetPuesto.cliente;
-    const clienteNombre = clienteData?.nombre_empresa || 'Cliente Corporativo';
+    let clienteNombre = 'Cliente Corporativo';
+    if (targetPuesto.contrato_id) {
+      const { data: conRow } = await admin
+        .from('contratos')
+        .select('id, cliente_id, cliente:clientes(id, nombre_empresa, nit)')
+        .eq('id', targetPuesto.contrato_id)
+        .limit(1);
+      const cli = conRow?.[0]?.cliente;
+      const cliObj = Array.isArray(cli) ? cli[0] : cli;
+      if (cliObj?.nombre_empresa) clienteNombre = cliObj.nombre_empresa;
+    }
 
     // FASE 1: CONSULTAR MINUTAS Y NOVEDADES (CLASIFICACIÓN POR CRITICIDAD)
     const { data: rawMinutas } = await admin
