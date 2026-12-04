@@ -484,6 +484,27 @@ export class IaService {
           }
         }
 
+        if (activeWM.operacion === 'CREAR_MINUTA_NOVEDAD') {
+          const looksLikeUnrelatedCommand =
+            /^(cuantos|cuantas|cual|cuales|quien|quienes|abre|abrir|cierra|cerrar|reinicia|revisa|audita|muestra|lista|ver)\b/i.test(qNorm) ||
+            (userQuery.includes('?') && userQuery.trim().length < 75);
+          if (!looksLikeUnrelatedCommand) {
+            return await this.handleMinutaNovedadTurn({
+              userQuery,
+              correctedQuery,
+              qNorm,
+              existingDraft: activeWM.datos_recolectados || {},
+              user,
+              activeUserName,
+              canal,
+              startTime,
+              isContinuation: true,
+              emit,
+            });
+          }
+          await this.catorceBrain.clearWorkingMemory(user);
+        }
+
         if (activeWM.operacion === 'CREAR_EMPLEADO') {
           const datos = activeWM.datos_recolectados || {};
           const prevCed = datos.cedula;
@@ -1021,74 +1042,39 @@ export class IaService {
       }
 
       // =========================================================================
-      // 0-3: REGISTRO DE NOVEDAD EN PUESTO (EJ: CABRACHI)
+      // 0-3: REGISTRO DE NOVEDAD EN PUESTO CON MEMORIA MULTI-TURNO Y CONTEXTO (EJ: CABRACHI)
       // =========================================================================
+      const isReadOnlyNovedadQuery =
+        /\b(cuantas|cuantos|ver|mostrar|muestra|listar|lista|consultar|consulta|revisar|revisa|auditar|audita|resumen|reporte de|hubo|tienen|hay)\b/i.test(
+          qNorm,
+        ) &&
+        !/\b(registra|registrar|reporta|reportar|asentar|asienta|anota|anotar|dar|pon|poner|agrega|agregar|ingresa|ingresar|crea|crear|deja|dejar|cargar|carga)\b/i.test(
+          qNorm,
+        );
+
       const isNovedadPuesto =
-        /\b(registra|registrar|reporta|reportar|asentar|anota)\b.*\b(novedad|minuta|incidente)\b/i.test(qNorm) ||
-        (/\b(novedad|incidente)\b/i.test(qNorm) && /\b(en el puesto|al puesto|en)\b/i.test(qNorm));
+        !isReadOnlyNovedadQuery &&
+        (/\b(registra|registrar|reporta|reportar|asentar|asienta|anota|anotar|dar|pon|poner|agrega|agregar|ingresa|ingresar|crea|crear|deja|dejar|cargar|carga)\b.*\b(novedad|minuta|incidente|observacion)\b/i.test(
+          qNorm,
+        ) ||
+          (/\b(novedad|minuta|incidente)\b/i.test(qNorm) &&
+            /\b(a la minuta|en la minuta|de la minuta|en el puesto|al puesto|del edificio|en edificio)\b/i.test(
+              qNorm,
+            )));
 
       if (isNovedadPuesto) {
-        const puestoMatch = userQuery.match(/(?:en el puesto|al puesto|en puesto|en)\s+([a-zA-Z0-9_\s\u00e1\u00e9\u00ed\u00f3\u00fa\u00c1\u00c9\u00cd\u00d3\u00da\u00f1\u00d1]+)/i);
-        let puestoCandidate = puestoMatch ? puestoMatch[1].replace(/[:,\-].*$/, '').replace(/\b(novedad|minuta|que|dos puntos)\b.*$/i, '').trim() : '';
-
-        let detalle = userQuery.replace(/.*(?:novedad|minuta|incidente)(?:\s+en\s+[\w\s]+)?(?:\s*[:\-]\s*|\s+que\s+|\s+de\s+)?/i, '').trim();
-        if (!detalle || detalle.length < 5) {
-          detalle = userQuery;
-        }
-
-        if (puestoCandidate && detalle && detalle.length >= 5) {
-          try {
-            const resNov = await this.catorceBrain.toolRegistrarNovedadPuesto(
-              {
-                puestoNombre: puestoCandidate,
-                detalleNovedad: detalle,
-                tipoNovedad: 'Novedad de Servicio',
-                nivelRiesgo: /urgente|grave|critico|falla/i.test(detalle) ? 'alto' : 'medio',
-              },
-              user,
-            );
-
-            const msg = `He registrado la novedad en la minuta oficial de Prolicontrol:\n\n* Puesto: **${resNov.puestoNombre}**\n* Detalle: ${detalle}\n* Nivel de riesgo: ${resNov.minuta.nivel_riesgo.toUpperCase()}\n* Fecha y Hora: ${resNov.minuta.fecha} ${resNov.minuta.hora}\n* Codigo de auditoria: ${resNov.auditCode}`;
-            const voiceSnippet = `${activeUserName}, la novedad para el puesto ${resNov.puestoNombre} ha sido registrada exitosamente en la minuta oficial.`;
-            const audioUrl = await this.generateVoiceIfRequested(voiceSnippet, canal);
-            this.catorceBrain.appendConversationTurn(user, userQuery, msg, canal, ['minutas'], ['CATORCE-OPS:registrarNovedadMinuta']);
-            return {
-              ok: true,
-              assistant: 'CATORCE',
-              actionExecuted: 'REGISTRO_NOVEDAD_COMPLETO',
-              activity: `Novedad asentada en puesto ${resNov.puestoNombre}`,
-              interactiveResults: {
-                type: 'novedad_registrada',
-                data: resNov.minuta,
-              },
-              message: msg,
-              audioUrl,
-              latencyMs: Date.now() - startTime,
-            };
-          } catch {
-            const fallbackPuestoMsg = `${activeUserName}, para asentar la novedad con exactitud en la minuta de Prolicontrol, confirme a que puesto o edificio corresponde.`;
-            const audioUrl = await this.generateVoiceIfRequested(fallbackPuestoMsg, canal);
-            return {
-              ok: true,
-              assistant: 'CATORCE',
-              actionExecuted: 'PREGUNTA_PUESTO_MINUTA',
-              message: fallbackPuestoMsg,
-              audioUrl,
-              latencyMs: Date.now() - startTime,
-            };
-          }
-        } else {
-          const askPuestoMsg = `${activeUserName}, a que puesto o edificio de Prolicontrol corresponde esta novedad para registrarla de inmediato en el libro de minutas?`;
-          const audioUrl = await this.generateVoiceIfRequested(askPuestoMsg, canal);
-          return {
-            ok: true,
-            assistant: 'CATORCE',
-            actionExecuted: 'PREGUNTA_PUESTO_MINUTA',
-            message: askPuestoMsg,
-            audioUrl,
-            latencyMs: Date.now() - startTime,
-          };
-        }
+        return await this.handleMinutaNovedadTurn({
+          userQuery,
+          correctedQuery,
+          qNorm,
+          existingDraft: {},
+          user,
+          activeUserName,
+          canal,
+          startTime,
+          isContinuation: false,
+          emit,
+        });
       }
 
       // =========================================================================
@@ -5662,6 +5648,190 @@ Devuelve UN SOLO JSON valido con esta estructura exacta (sin markdown ni emojis)
     }
 
     return null;
+  }
+
+  private async handleMinutaNovedadTurn(params: {
+    userQuery: string;
+    correctedQuery: string;
+    qNorm: string;
+    existingDraft: { puestoId?: number; puestoNombre?: string; detalle?: string };
+    user: any;
+    activeUserName: string;
+    canal: string;
+    startTime: number;
+    isContinuation: boolean;
+    emit?: (evt: CatorceStreamEvent) => void;
+  }) {
+    const {
+      userQuery,
+      correctedQuery,
+      qNorm,
+      existingDraft,
+      user,
+      activeUserName,
+      canal,
+      startTime,
+      isContinuation,
+      emit,
+    } = params;
+
+    const telemetry = await this.catorceBrain.getRealtimeBrainTelemetry(user);
+    const entityCtx = this.catorceBrain.resolveQueryEntitiesAndContext(
+      correctedQuery,
+      user,
+      telemetry,
+    );
+
+    let puestoNombre = existingDraft.puestoNombre || '';
+    let puestoId = existingDraft.puestoId;
+
+    if (!puestoNombre || !isContinuation) {
+      if (entityCtx.resolvedPuesto) {
+        puestoId = entityCtx.resolvedPuesto.id;
+        puestoNombre = entityCtx.resolvedPuesto.nombre;
+      } else {
+        const explicitMatch = userQuery.match(
+          /(?:a la minuta del|en la minuta del|de la minuta del|en el puesto|al puesto|del puesto|en puesto|del edificio|al edificio|en edificio|en)\s+([^:.,\n]+)/i,
+        );
+        const candidate = explicitMatch
+          ? explicitMatch[1]
+              .replace(/\b(?:que|donde|porque|novedad|minuta)\b.*$/i, '')
+              .trim()
+          : isContinuation && !existingDraft.puestoNombre
+            ? userQuery.split(/[:,]/)[0].trim()
+            : '';
+
+        if (candidate) {
+          const { matchedPuesto } = await this.catorceBrain.resolvePuestoByNameOrContext(
+            candidate,
+            user,
+          );
+          if (matchedPuesto) {
+            puestoId = matchedPuesto.id;
+            puestoNombre = matchedPuesto.nombre;
+          }
+        }
+      }
+    }
+
+    let detalle = existingDraft.detalle || '';
+    const explicitSep = userQuery.match(/(?::|-\s+|\bque\s+|\bnovedad\s+es\s+)(.+)$/i);
+    if (explicitSep && explicitSep[1].trim().length >= 5) {
+      const candidateDet = explicitSep[1].trim();
+      if (
+        !/^(?:a la minuta|en la minuta|del edificio|en el edificio|al puesto|en el puesto|el puesto|edificio)\b/i.test(
+          candidateDet,
+        )
+      ) {
+        detalle = candidateDet;
+      }
+    } else if (isContinuation && existingDraft.puestoNombre && !existingDraft.detalle) {
+      const cleanedCont = userQuery
+        .replace(
+          /^(?:catorce|14|ingeniero|inge|por favor|listo|bueno|la novedad es|el detalle es|novedad)\b[\s,:-]*/i,
+          '',
+        )
+        .trim();
+      if (cleanedCont.length >= 4) {
+        detalle = cleanedCont;
+      }
+    } else if (isContinuation && !existingDraft.puestoNombre && userQuery.includes(',')) {
+      const afterComma = userQuery.split(',').slice(1).join(',').trim();
+      if (afterComma.length >= 4) detalle = afterComma;
+    }
+
+    if (detalle && detalle.length > 0 && puestoNombre) {
+      const normDet = this.catorceBrain.normalizeBrainText(detalle);
+      const normPuesto = this.catorceBrain.normalizeBrainText(puestoNombre);
+      if (normDet === normPuesto || normDet.length < 4) {
+        detalle = '';
+      }
+    }
+
+    if (puestoNombre && detalle) {
+      await this.catorceBrain.clearWorkingMemory(user);
+      const resNov = await this.catorceBrain.toolRegistrarNovedadPuesto(
+        {
+          puestoNombre,
+          detalleNovedad: detalle,
+          tipoNovedad: 'Novedad de Servicio',
+          nivelRiesgo: /urgente|grave|critico|falla|dano|hurto|intrusion|emergencia/i.test(
+            qNorm,
+          )
+            ? 'alto'
+            : 'medio',
+        },
+        user,
+      );
+
+      const msg = `Listo ${activeUserName}, he registrado la novedad en la minuta oficial de Prolicontrol:\n\n* Puesto: **${resNov.puestoNombre}**\n* Detalle: ${detalle}\n* Nivel de riesgo: ${resNov.minuta.nivel_riesgo.toUpperCase()}\n* Fecha y Hora: ${resNov.minuta.fecha} ${resNov.minuta.hora}\n* Código de auditoría: ${resNov.auditCode}`;
+      emit?.({ type: 'delta', text: msg });
+      const voiceSnippet = `${activeUserName}, la novedad para ${resNov.puestoNombre} quedó registrada en la minuta oficial.`;
+      const audioUrl = await this.generateVoiceIfRequested(voiceSnippet, canal);
+      this.catorceBrain.appendConversationTurn(
+        user,
+        userQuery,
+        msg,
+        canal,
+        ['minutas'],
+        ['CATORCE-OPS:registrarNovedadMinuta'],
+      );
+      return {
+        ok: true,
+        assistant: 'CATORCE',
+        actionExecuted: 'REGISTRO_NOVEDAD_COMPLETO',
+        activity: `Novedad asentada en puesto ${resNov.puestoNombre}`,
+        interactiveResults: {
+          type: 'novedad_registrada',
+          data: resNov.minuta,
+        },
+        message: msg,
+        audioUrl,
+        latencyMs: Date.now() - startTime,
+      };
+    }
+
+    const faltantes: string[] = [];
+    if (!puestoNombre) faltantes.push('puesto');
+    if (!detalle) faltantes.push('detalle');
+
+    await this.catorceBrain.saveWorkingMemory(user, {
+      tarea_activa: puestoNombre
+        ? `Registrar novedad en ${puestoNombre}`
+        : 'Registrar novedad en minuta',
+      operacion: 'CREAR_MINUTA_NOVEDAD',
+      datos_recolectados: { puestoId, puestoNombre, detalle },
+      campos_faltantes: faltantes,
+      estado: 'ESPERANDO_DATOS',
+      ultimo_prompt: userQuery,
+    });
+
+    const askMsg =
+      puestoNombre && !detalle
+        ? `${activeUserName}, listo para asentar la novedad en **${puestoNombre}**. ¿Cuál es el detalle o reporte que desea registrar?`
+        : !puestoNombre && detalle
+          ? `${activeUserName}, ¿a qué puesto o edificio corresponde esta novedad para registrarla en la minuta oficial?`
+          : `${activeUserName}, indíqueme el puesto o edificio y el detalle de la novedad para registrarla de inmediato en la minuta.`;
+
+    emit?.({ type: 'delta', text: askMsg });
+    const audioUrl = await this.generateVoiceIfRequested(askMsg, canal);
+    this.catorceBrain.appendConversationTurn(
+      user,
+      userQuery,
+      askMsg,
+      canal,
+      ['minutas'],
+      ['CATORCE-WM:solicitarDatosNovedad'],
+    );
+    return {
+      ok: true,
+      assistant: 'CATORCE',
+      actionExecuted: 'PREGUNTA_DATOS_MINUTA',
+      awaitingConfirmation: false,
+      message: askMsg,
+      audioUrl,
+      latencyMs: Date.now() - startTime,
+    };
   }
 
 }

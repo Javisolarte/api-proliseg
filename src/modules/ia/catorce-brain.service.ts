@@ -1347,6 +1347,64 @@ ${contenido}
   /**
    * 📻 ACCIÓN AUTÓNOMA: Registrar Novedad / Minuta por Voz o Texto (Ej: Radio-Operadora "Agrega una nueva novedad en el edificio Amira...")
    */
+  /**
+   * Resuelve un puesto de trabajo activo usando nombre exacto, tolerancia ortográfica/fonética o contexto anafórico de sesión.
+   */
+  public async resolvePuestoByNameOrContext(
+    rawTarget: string,
+    user?: any,
+  ): Promise<{ matchedPuesto: any | null; allPuestos: any[] }> {
+    const admin = this.supabase.getSupabaseAdminClient();
+    const rawTrimmed = (rawTarget || '').trim();
+    const normRaw = this.normalizeBrainText(rawTrimmed);
+    const isImplicit =
+      !rawTrimmed ||
+      /^(sede principal|ahi|ahi mismo|ese puesto|en ese puesto|ese edificio|en ese edificio|el mismo|mismo puesto|aqui|alla)$/i.test(
+        normRaw,
+      );
+    const sessionCtx = user ? this.getSessionEntityContext(user) : null;
+    const searchTarget = (
+      isImplicit && sessionCtx?.lastPuesto?.nombre ? sessionCtx.lastPuesto.nombre : rawTrimmed
+    ).toLowerCase();
+
+    const { data: allPuestos } = await admin
+      .from('puestos_trabajo')
+      .select('id, nombre, ciudad, direccion, activo')
+      .eq('activo', true);
+
+    const list = allPuestos || [];
+    const normSearch = this.normalizeBrainText(searchTarget);
+    let matchedPuesto =
+      normSearch.length >= 2
+        ? list.find((p: any) => this.normalizeBrainText(p.nombre || '').includes(normSearch)) || null
+        : null;
+
+    if (!matchedPuesto && searchTarget) {
+      const cleanPuestoTarget = this.normalizeFuzzy(searchTarget)
+        .replace(/\b(edificio|puesto|conjunto|sede|unidad|torre|de la minuta|en la minuta|la minuta|minuta)\b/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (cleanPuestoTarget.length >= 3) {
+        const ranked = list
+          .map((p: any) => ({ p, score: fuzzyScoreText(cleanPuestoTarget, p.nombre || '') }))
+          .filter((x) => x.score >= 7.2)
+          .sort((a, b) => b.score - a.score);
+        if (ranked.length > 0) {
+          matchedPuesto = ranked[0].p;
+        }
+      }
+    }
+
+    if (matchedPuesto && user) {
+      this.updateSessionEntityContext(user, {
+        lastPuesto: { id: matchedPuesto.id, nombre: matchedPuesto.nombre },
+        lastAction: 'CREAR_MINUTA',
+      });
+    }
+
+    return { matchedPuesto, allPuestos: list };
+  }
+
   public async executeAutonomousMinutaOrNovedad(
     params: {
       edificio_o_puesto: string;
@@ -1361,49 +1419,10 @@ ${contenido}
     user: any,
   ) {
     const admin = this.supabase.getSupabaseAdminClient();
-    const rawEdificio = (params.edificio_o_puesto || '').trim();
-    const isImplicitPuesto =
-      !rawEdificio ||
-      /^(sede principal|ahi|ahi mismo|ese puesto|en ese puesto|ese edificio|en ese edificio|el mismo|mismo puesto|aqui|alla)$/i.test(
-        this.normalizeBrainText(rawEdificio),
-      );
-    const sessionCtx = this.getSessionEntityContext(user);
-    const searchTarget = (isImplicitPuesto && sessionCtx?.lastPuesto?.nombre ? sessionCtx.lastPuesto.nombre : rawEdificio).toLowerCase();
-
-    // 1. Buscar el puesto de trabajo o edificio con verificación rigurosa + tolerancia ortográfica/fonética
-    const { data: allPuestos } = await admin
-      .from('puestos_trabajo')
-      .select('id, nombre, ciudad, direccion, activo')
-      .eq('activo', true);
-
-    let matchedPuesto = (allPuestos || []).find((p: any) =>
-      p.nombre.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').includes(
-        searchTarget.normalize('NFD').replace(/[\u0300-\u036f]/g, ''),
-      ),
+    const { matchedPuesto, allPuestos } = await this.resolvePuestoByNameOrContext(
+      params.edificio_o_puesto,
+      user,
     );
-
-    if (!matchedPuesto && searchTarget) {
-      const cleanPuestoTarget = this.normalizeFuzzy(searchTarget)
-        .replace(/\b(edificio|puesto|conjunto|sede|unidad|torre)\b/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-      if (cleanPuestoTarget.length >= 3) {
-        const ranked = (allPuestos || [])
-          .map((p: any) => ({ p, score: fuzzyScoreText(cleanPuestoTarget, p.nombre || '') }))
-          .filter((x) => x.score >= 7.2)
-          .sort((a, b) => b.score - a.score);
-        if (ranked.length > 0) {
-          matchedPuesto = ranked[0].p;
-        }
-      }
-    }
-
-    if (matchedPuesto) {
-      this.updateSessionEntityContext(user, {
-        lastPuesto: { id: matchedPuesto.id, nombre: matchedPuesto.nombre },
-        lastAction: 'CREAR_MINUTA',
-      });
-    }
 
     // 🛡️ VERIFICACIÓN ESTRICTA: NUNCA asignar a un puesto arbitrario sin confirmación
     if (!matchedPuesto) {
@@ -2828,14 +2847,8 @@ ${params.persona_involucrada ? `• Persona / Visitante: ${params.persona_involu
   public async toolRegistrarNovedadPuesto(params: { puestoNombre: string; detalleNovedad: string; tipoNovedad?: string; nivelRiesgo?: string; personaInvolucrada?: string }, user: any) {
     const admin = this.supabase.getSupabaseAdminClient();
     const pName = (params.puestoNombre || '').trim();
+    const { matchedPuesto: puesto } = await this.resolvePuestoByNameOrContext(pName, user);
 
-    const { data: puestos } = await admin
-      .from('puestos_trabajo')
-      .select('id, nombre, ciudad')
-      .ilike('nombre', `%${pName}%`)
-      .limit(3);
-
-    const puesto = puestos && puestos.length > 0 ? puestos[0] : null;
     if (!puesto && pName) {
       throw new Error(`No se encontro el puesto "${pName}" en Prolicontrol. Por favor confirme el nombre exacto.`);
     }
