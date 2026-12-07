@@ -6913,6 +6913,46 @@ export class ControlAccesoService implements OnModuleInit {
   async updateRegistroRecopilacion(id: number, input: any) {
     const admin = this.supabase.getSupabaseAdminClient();
 
+    let existingRec: { id: number; lugar_id?: number; cedula?: string } | null = null;
+    if (input.foto_base64) {
+      const { data: recActual } = await admin
+        .from('control_acceso_recoleccion_registros')
+        .select('id, lugar_id, cedula')
+        .eq('id', id)
+        .maybeSingle();
+      existingRec = recActual;
+    }
+
+    let nuevaFotoUrl: string | null = null;
+    if (input.foto_base64 && String(input.foto_base64).trim()) {
+      const rawFoto = String(input.foto_base64).trim();
+      const match = rawFoto.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+      const mime = match ? match[1].toLowerCase() : 'image/jpeg';
+      const base64Data = match ? match[2] : rawFoto;
+      const contentType = mime === 'image/png' ? 'image/png' : (mime === 'image/webp' ? 'image/webp' : 'image/jpeg');
+      const ext = contentType === 'image/png' ? 'png' : (contentType === 'image/webp' ? 'webp' : 'jpg');
+      const folderId = existingRec?.lugar_id || input.lugar_id || 'recopilacion';
+      const fileName = `control-acceso-${folderId}-${id}-${Date.now()}.${ext}`;
+      const filePath = `${folderId}/${fileName}`;
+      const fileBuffer = Buffer.from(base64Data, 'base64');
+
+      const { error: uploadError } = await admin
+        .storage
+        .from('control-acceso-faces')
+        .upload(filePath, fileBuffer, { upsert: true, contentType });
+
+      if (uploadError) {
+        this.logger.error(`Error subiendo nueva foto de recopilación (${id}): ${uploadError.message}`);
+        throw new Error(`No se pudo guardar la foto de rostro: ${uploadError.message}`);
+      }
+
+      const { data: pub } = admin.storage.from('control-acceso-faces').getPublicUrl(filePath);
+      nuevaFotoUrl = pub?.publicUrl || null;
+      if (!nuevaFotoUrl) {
+        throw new Error('No se pudo obtener la URL pública de la nueva foto de rostro');
+      }
+    }
+
     const tagCode = input.codigo_tarjeta && String(input.codigo_tarjeta).trim() ? String(input.codigo_tarjeta).trim() : (input.codigo_tag && String(input.codigo_tag).trim() ? String(input.codigo_tag).trim() : null);
     const entregada = input.tarjeta_entregada !== undefined ? !!input.tarjeta_entregada : (input.tag_entregado !== undefined ? !!input.tag_entregado : false);
     const tagActivo = input.tarjeta_activa !== undefined ? !!input.tarjeta_activa : (input.tag_activo !== undefined ? !!input.tag_activo : true);
@@ -6943,6 +6983,11 @@ export class ControlAccesoService implements OnModuleInit {
       tarjeta_fecha_entrega: fechaEntrega,
       tarjeta_activa: tagActivo,
     };
+
+    if (nuevaFotoUrl) {
+      payload.foto_rostro_url = nuevaFotoUrl;
+    }
+
     const { data, error } = await admin
       .from('control_acceso_recoleccion_registros')
       .update(payload)
@@ -6951,8 +6996,9 @@ export class ControlAccesoService implements OnModuleInit {
       .single();
     if (error) throw error;
 
-    // Si ya existe en personas_gestion_acceso, mantener actualizada la tarjeta, entrega y estado
-    if (input.cedula) {
+    // Si ya existe en personas_gestion_acceso, mantener actualizada la tarjeta, entrega, estado y rostro
+    const cedulaLookup = (input.cedula ? String(input.cedula).trim() : '') || (existingRec?.cedula ? String(existingRec.cedula).trim() : '');
+    if (cedulaLookup) {
       try {
         const updatePersona: any = {};
         if (tagCode !== undefined) updatePersona.codigo_tarjeta = tagCode;
@@ -6964,10 +7010,46 @@ export class ControlAccesoService implements OnModuleInit {
           await admin
             .from('personas_gestion_acceso')
             .update(updatePersona)
-            .eq('documento_identidad', String(input.cedula).trim());
+            .eq('documento_identidad', cedulaLookup);
+        }
+
+        if (nuevaFotoUrl) {
+          const { data: personaExistente } = await admin
+            .from('personas_gestion_acceso')
+            .select('id, activo')
+            .eq('documento_identidad', cedulaLookup)
+            .maybeSingle();
+
+          if (personaExistente?.id) {
+            await admin
+              .from('biometria_facial')
+              .insert({
+                persona_id: personaExistente.id,
+                foto_url_storage: nuevaFotoUrl,
+                fecha_captura: new Date().toISOString(),
+                sincronizado_en_biometrico: true,
+              });
+
+            if (personaExistente.activo !== false) {
+              const { data: permisos } = await admin
+                .from('acceso_permisos_dispositivos')
+                .select('dispositivo_id')
+                .eq('persona_id', personaExistente.id);
+
+              if (permisos && permisos.length > 0) {
+                Promise.all(
+                  permisos.map((perm: any) =>
+                    this.pushPersonaToDevice(personaExistente.id, perm.dispositivo_id).catch((hwErr) => {
+                      this.logger.warn(`⚠️ [RECOPILACION FOTO SYNC] No se pudo actualizar rostro en dispositivo ${perm.dispositivo_id}: ${hwErr.message}`);
+                    })
+                  )
+                ).catch(() => {});
+              }
+            }
+          }
         }
       } catch (pErr) {
-        this.logger.warn(`⚠️ [RECOPILACION UPDATE] No se pudo sincronizar tarjeta en personas_gestion_acceso: ${pErr.message}`);
+        this.logger.warn(`⚠️ [RECOPILACION UPDATE] No se pudo sincronizar datos en personas_gestion_acceso: ${pErr.message}`);
       }
     }
 
