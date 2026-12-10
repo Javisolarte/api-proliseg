@@ -1,5 +1,6 @@
-import { Controller, Get, Post, Put, Delete, Body, Param, Query, UseGuards, Request } from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiResponse, ApiBearerAuth, ApiQuery } from '@nestjs/swagger';
+import { Controller, Get, Post, Put, Delete, Body, Param, Query, UseGuards, Request, UseInterceptors, UploadedFile } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { ApiTags, ApiOperation, ApiResponse, ApiBearerAuth, ApiQuery, ApiConsumes } from '@nestjs/swagger';
 import { AutoservicioService } from './autoservicio.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import {
@@ -146,6 +147,12 @@ export class AutoservicioSupervisorController {
         return this.autoservicioService.getUbicacionesActivasSupervisores();
     }
 
+    @Get('estado-flota')
+    @ApiOperation({ summary: 'Estado en tiempo real de toda la flota de supervisores' })
+    getEstadoFlota() {
+        return this.autoservicioService.getUbicacionesActivasSupervisores();
+    }
+
     // 9. Iniciar Visita a Puesto
     @Post('visitas/iniciar')
     @ApiOperation({ summary: 'Iniciar Visita a Puesto' })
@@ -192,11 +199,25 @@ export class AutoservicioSupervisorController {
         return this.autoservicioService.crearMinutaRuta(dto, supervisorId);
     }
 
-    // 15. Cargar Evidencia
+    // 15. Cargar Evidencia (JSON o Multipart)
     @Post('evidencias')
-    @ApiOperation({ summary: 'Cargar Evidencia (Foto/Audio/Video)' })
+    @ApiOperation({ summary: 'Cargar Evidencia (URL JSON)' })
     cargarEvidencia(@Body() dto: CargarEvidenciaDto) {
         return this.autoservicioService.cargarEvidencia(dto);
+    }
+
+    @Post('evidencias/upload')
+    @ApiOperation({ summary: 'Subir archivo de evidencia o anexo (foto, audio, video, PDF/doc)' })
+    @ApiConsumes('multipart/form-data')
+    @UseInterceptors(FileInterceptor('file'))
+    subirArchivoRevista(
+        @UploadedFile() file: any,
+        @Query('tipo') tipo: string,
+        @Body('tipo') bodyTipo: string,
+        @Request() req
+    ) {
+        const supervisorId = req.user.empleadoId;
+        return this.autoservicioService.subirArchivoRevista(file, supervisorId, tipo || bodyTipo);
     }
 
     // 16. Vehículo Asignado
@@ -366,9 +387,51 @@ export class AutoservicioSupervisorController {
     }
 
     @Get('minutas-puestos')
-    @ApiOperation({ summary: 'Ver minutas de todos los puestos de la ruta' })
-    getMinutasPuestos(@Query('ejecucion_id') ejecucionId: number) {
-        return this.autoservicioService.getMinutasRutaAsignada(ejecucionId);
+    @ApiOperation({ summary: 'Ver revistas/minutas realizadas por el supervisor o en una ejecución' })
+    @ApiQuery({ name: 'ejecucion_id', required: false, type: Number })
+    getMinutasPuestos(@Query('ejecucion_id') ejecucionId: number, @Request() req) {
+        const supervisorId = req.user.empleadoId;
+        return this.autoservicioService.getMinutasRutaAsignada(ejecucionId ? +ejecucionId : undefined, supervisorId);
+    }
+
+    @Get('puestos/:puesto_id/vigilantes')
+    @ApiOperation({ summary: 'Obtener vigilantes asignados o en turno en un puesto' })
+    getVigilantesPuesto(@Param('puesto_id') puestoId: string) {
+        return this.autoservicioService.getVigilantesEnPuesto(+puestoId);
+    }
+
+    @Get('revistas')
+    @ApiOperation({ summary: 'Listar revistas de supervisión con filtros (Central)' })
+    listarRevistas(
+        @Query('fecha_desde') fechaDesde?: string,
+        @Query('fecha_hasta') fechaHasta?: string,
+        @Query('supervisor_id') supervisorId?: number,
+        @Query('puesto_id') puestoId?: number,
+        @Query('estado') estado?: string,
+        @Query('ejecucion_id') ejecucionId?: number,
+        @Query('limit') limit?: number
+    ) {
+        return this.autoservicioService.listarRevistas({
+            fecha_desde: fechaDesde,
+            fecha_hasta: fechaHasta,
+            supervisor_id: supervisorId ? +supervisorId : undefined,
+            puesto_id: puestoId ? +puestoId : undefined,
+            estado,
+            ejecucion_id: ejecucionId ? +ejecucionId : undefined,
+            limit: limit ? +limit : undefined
+        });
+    }
+
+    @Get('revistas/:id')
+    @ApiOperation({ summary: 'Detalle completo (dossier) de una revista de supervisión' })
+    getRevistaDetalle(@Param('id') id: string) {
+        return this.autoservicioService.getRevistaDetalle(+id);
+    }
+
+    @Put('revistas/:id/resolver')
+    @ApiOperation({ summary: 'Marcar como resuelta una revista con novedad desde Central' })
+    resolverRevista(@Param('id') id: string, @Body() body: { resolucion: string }, @Request() req) {
+        return this.autoservicioService.resolverRevista(+id, body.resolucion, req.user.id);
     }
 
     // Métodos Adicionales Útiles

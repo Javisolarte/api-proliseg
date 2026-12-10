@@ -11,8 +11,8 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../auth/guards/permissions.guard';
 import { RequirePermissions } from '../auth/decorators/permissions.decorator';
 
-@ApiTags('Módulo Supervisor (Móvil)')
-@Controller('supervisor')
+@ApiTags('Módulo Supervisor (Legacy)')
+@Controller('supervisor-legacy')
 @UseGuards(JwtAuthGuard, PermissionsGuard)
 @RequirePermissions('supervisor')
 @ApiBearerAuth("JWT-auth")

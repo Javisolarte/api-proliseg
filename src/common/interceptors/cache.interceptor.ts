@@ -18,6 +18,10 @@ export class HttpCacheInterceptor extends CacheInterceptor {
       url.includes('/health') ||
       url.includes('/boton-panico') ||
       url.includes('/ubicaciones') ||
+      url.includes('/supervisor') ||
+      url.includes('/rutas') ||
+      url.includes('/visitas') ||
+      url.includes('/minutas') ||
       url.includes('/eventos') ||
       url.includes('/webhooks') ||
       url.includes('/snapshot') ||

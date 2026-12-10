@@ -1,4 +1,4 @@
-import { IsNumber, IsOptional, IsString, IsNotEmpty, IsDateString } from 'class-validator';
+import { IsNumber, IsOptional, IsString, IsNotEmpty, IsDateString, IsBoolean } from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
 
 export class RegistrarUbicacionDto {
@@ -7,10 +7,10 @@ export class RegistrarUbicacionDto {
     @IsNotEmpty()
     empleado_id: number;
 
-    @ApiProperty({ example: 45 })
+    @ApiProperty({ example: 45, required: false })
+    @IsOptional()
     @IsNumber()
-    @IsNotEmpty()
-    usuario_id: number;
+    usuario_id?: number;
 
     @ApiProperty({ example: 88, required: false })
     @IsOptional()
@@ -35,10 +35,35 @@ export class RegistrarUbicacionDto {
     @IsNumber()
     velocidad?: number;
 
+    @ApiProperty({ example: 35.5, required: false, description: 'Velocidad en km/h' })
+    @IsOptional()
+    @IsNumber()
+    velocidad_kmh?: number;
+
     @ApiProperty({ example: 78, required: false })
     @IsOptional()
     @IsNumber()
     bateria?: number;
+
+    @ApiProperty({ example: 45, required: false, description: 'Ejecución de ruta activa si aplica' })
+    @IsOptional()
+    @IsNumber()
+    ejecucion_id?: number;
+
+    @ApiProperty({ example: 180, required: false, description: 'Rumbo en grados (0-360)' })
+    @IsOptional()
+    @IsNumber()
+    heading?: number;
+
+    @ApiProperty({ example: true, required: false })
+    @IsOptional()
+    @IsBoolean()
+    en_movimiento?: boolean;
+
+    @ApiProperty({ example: '4G', required: false })
+    @IsOptional()
+    @IsString()
+    red?: string;
 
     @ApiProperty({ example: 1706240000000, description: 'Timestamp del cliente en MS' })
     @IsNumber()

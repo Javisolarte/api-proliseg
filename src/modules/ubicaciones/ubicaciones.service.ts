@@ -13,7 +13,16 @@ export class UbicacionesService {
      */
     async registrar(dto: RegistrarUbicacionDto) {
         const db = this.supabase.getClient();
-        const { timestamp, ...insertData } = dto as any;
+        const { timestamp, velocidad_kmh, ...rest } = dto as any;
+        const insertData: any = {
+            ...rest,
+            velocidad: rest.velocidad != null
+                ? rest.velocidad
+                : (velocidad_kmh != null ? Number(velocidad_kmh) / 3.6 : null),
+        };
+        if (timestamp) {
+            insertData.created_at = new Date(timestamp).toISOString();
+        }
         const { data, error } = await db
             .from('empleado_ubicaciones')
             .insert(insertData)
@@ -22,6 +31,32 @@ export class UbicacionesService {
 
         if (error) throw error;
         return data;
+    }
+
+    /**
+     * Resuelve el empleado_id y usuario_id reales a partir del UUID de Supabase Auth
+     */
+    async resolverEmpleadoPorAuthUserId(authUserId: string): Promise<{ empleado_id: number | null; usuario_id: number | null; rol: string | null }> {
+        const db = this.supabase.getClient();
+        const { data: usuario } = await db
+            .from('usuarios_externos')
+            .select('id, rol')
+            .eq('user_id', authUserId)
+            .maybeSingle();
+
+        if (!usuario) return { empleado_id: null, usuario_id: null, rol: null };
+
+        const { data: emp } = await db
+            .from('empleados')
+            .select('id, rol')
+            .eq('usuario_id', usuario.id)
+            .maybeSingle();
+
+        return {
+            empleado_id: emp?.id ?? null,
+            usuario_id: usuario.id,
+            rol: emp?.rol || usuario.rol || null,
+        };
     }
 
     /**

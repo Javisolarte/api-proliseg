@@ -9,6 +9,7 @@ import {
 } from '@nestjs/websockets';
 import { Server, Socket, Namespace } from 'socket.io';
 import { Logger } from '@nestjs/common';
+import { OnEvent } from '@nestjs/event-emitter';
 import { AuthService } from '../auth/auth.service';
 import { UbicacionesService } from './ubicaciones.service';
 import { RegistrarUbicacionDto } from './dto/ubicaciones.dto';
@@ -57,8 +58,10 @@ export class UbicacionesGateway implements OnGatewayConnection, OnGatewayDisconn
     private socketToEmpleado: Map<string, number> = new Map();
 
     // Constantes de seguridad
-    private readonly SPEED_LIMIT_KMH = 250; // Tolerancia alta para evitar falsos positivos en autopista
-    private readonly MAX_Time_DRIFT_MS = 60 * 1000; // Rechazar puntos con +/- 60s de diferencia
+    private readonly SPEED_LIMIT_KMH = 250; // Descartar lecturas GPS imposibles
+    private readonly ALERT_SPEED_KMH = Number(process.env.SUPERVISION_VELOCIDAD_MAX_KMH || 80);
+    private readonly MAX_Time_DRIFT_MS = 10 * 60 * 1000; // Tolerar +/- 10 min de reloj móvil
+    private lastSpeedAlertAt: Map<number, number> = new Map();
 
     constructor(
         private readonly authService: AuthService,
@@ -79,17 +82,26 @@ export class UbicacionesGateway implements OnGatewayConnection, OnGatewayDisconn
                 return;
             }
 
-            // Mapear empleado (asumimos que el token trae info o se busca)
-            // Por simplicidad, extraemos ID o usamos uno genérico si es test
-            const empleado_id = user.user_id ? parseInt(user.user_id.split('-')[0], 16) : 0; // HACK provisional si ID no es numérico directo
-            // En producción: const empleado = await this.service.getEmpleadoByUserId(user.user_id);
+            // Resolver empleado_id y usuario_id reales desde BD
+            const resolved = await this.ubicacionesService.resolverEmpleadoPorAuthUserId(user.user_id);
+            const empleado_id = resolved.empleado_id || 0;
 
-            // Rehidratar sesión si existe (Reconexión)
-            let session = this.activeSessions.get(empleado_id); // Debería buscar por ID real
+            client.data.user = {
+                ...user,
+                empleado_id,
+                usuario_id: resolved.usuario_id,
+                rol: resolved.rol,
+            };
 
-            client.data.user = user;
+            if (empleado_id > 0) {
+                this.socketToEmpleado.set(client.id, empleado_id);
+                const existing = this.activeSessions.get(empleado_id);
+                if (existing) {
+                    existing.socket_id = client.id;
+                }
+            }
 
-            this.logger.log(`📍 Cliente conectado: ${user.email}`);
+            this.logger.log(`📍 Cliente conectado: ${user.email} (emp: ${empleado_id})`);
         } catch (error) {
             client.disconnect();
         }
@@ -99,8 +111,13 @@ export class UbicacionesGateway implements OnGatewayConnection, OnGatewayDisconn
         const empleadoId = this.socketToEmpleado.get(client.id);
         if (empleadoId) {
             this.socketToEmpleado.delete(client.id);
-            // No borramos activeSessions inmediatamente para permitir reconexión rápida
-            // Podríamos poner un timeout de limpieza
+            const session = this.activeSessions.get(empleadoId);
+            if (session && session.socket_id === client.id) {
+                this.server.to('tracking_dashboard').emit('supervisor_offline', {
+                    empleado_id: empleadoId,
+                    ts: Date.now()
+                });
+            }
         }
         this.logger.log(`📍 Cliente desconectado: ${client.id}`);
     }
@@ -109,18 +126,21 @@ export class UbicacionesGateway implements OnGatewayConnection, OnGatewayDisconn
      * ▶️ START TRACKING: Inicia sesión explícita
      */
     @SubscribeMessage('start_tracking')
-    handleStartTracking(@ConnectedSocket() client: Socket, @MessageBody() data: { empleado_id: number }) {
-        const existing = this.activeSessions.get(data.empleado_id);
+    handleStartTracking(@ConnectedSocket() client: Socket, @MessageBody() data: { empleado_id?: number }) {
+        const empleadoId = data?.empleado_id || client.data?.user?.empleado_id || 0;
+        if (!empleadoId) return { success: false, error: 'Missing empleado_id' };
+
+        const existing = this.activeSessions.get(empleadoId);
 
         const config = {
-            min_distance: 50,      // 50 metros
-            min_interval: 30000,   // 30 segundos
-            accuracy_threshold: 30 // 30 metros de precisión
+            min_distance: 25,      // 25 metros
+            min_interval: 15000,   // 15 segundos
+            accuracy_threshold: 120 // 120 metros de tolerancia en campo
         };
 
         const session: TrackingSession = existing || {
             socket_id: client.id,
-            empleado_id: data.empleado_id,
+            empleado_id: empleadoId,
             state: TrackingState.ACTIVE,
             last_update_ts: Date.now(),
             last_client_ts: 0,
@@ -130,17 +150,19 @@ export class UbicacionesGateway implements OnGatewayConnection, OnGatewayDisconn
             config
         };
 
-        // Actualizar socket ID por si es reconexión
         session.socket_id = client.id;
         session.state = TrackingState.ACTIVE;
 
-        this.activeSessions.set(data.empleado_id, session);
-        this.socketToEmpleado.set(client.id, data.empleado_id);
+        this.activeSessions.set(empleadoId, session);
+        this.socketToEmpleado.set(client.id, empleadoId);
 
-        // Unir a sala personal
-        client.join(`tracking_employee_${data.empleado_id}`);
+        client.join(`tracking_employee_${empleadoId}`);
 
-        this.logger.log(`▶️ Tracking iniciado para empleado ${data.empleado_id}`);
+        this.logger.log(`▶️ Tracking iniciado para empleado ${empleadoId}`);
+        this.server.to('tracking_dashboard').emit('supervisor_online', {
+            empleado_id: empleadoId,
+            ts: Date.now()
+        });
 
         return { success: true, state: 'ACTIVE', config };
     }
@@ -170,12 +192,21 @@ export class UbicacionesGateway implements OnGatewayConnection, OnGatewayDisconn
         @ConnectedSocket() client: Socket
     ) {
         const now = Date.now();
-        const empleadoId = data.empleado_id; // Confiar en el DTO o en el socket mapping
+        const empleadoId = data.empleado_id || client.data?.user?.empleado_id || this.socketToEmpleado.get(client.id) || 0;
+        if (!empleadoId) return { success: false, error: 'Missing empleado_id' };
+
+        // Enriquecer con IDs resueltos
+        const payloadToSave: RegistrarUbicacionDto = {
+            ...data,
+            empleado_id: empleadoId,
+            usuario_id: data.usuario_id || client.data?.user?.usuario_id || undefined,
+            timestamp: data.timestamp || now,
+            evento: data.evento || 'tracking',
+        };
 
         // 1. Recuperar sesión
         let session = this.activeSessions.get(empleadoId);
 
-        // Auto-crear si no existe (robusticidad) pero marcar warn
         if (!session) {
             session = {
                 socket_id: client.id,
@@ -186,98 +217,137 @@ export class UbicacionesGateway implements OnGatewayConnection, OnGatewayDisconn
                 last_saved_at: 0,
                 last_saved_lat: 0,
                 last_saved_lng: 0,
-                config: { min_distance: 50, min_interval: 30000, accuracy_threshold: 100 } // Default laxo
+                config: { min_distance: 25, min_interval: 15000, accuracy_threshold: 120 }
             };
             this.activeSessions.set(empleadoId, session);
             this.socketToEmpleado.set(client.id, empleadoId);
         }
 
-        // 2. 🛡️ VALIDACIONES (Rechazo temprano)
-
-        // A) Estado Activo
+        // 2. 🛡️ VALIDACIONES
         if (session.state !== TrackingState.ACTIVE) {
             return { success: false, error: 'Tracking not active' };
         }
 
-        // B) Coordenadas basura
-        if (!data.latitud || !data.longitud || (data.latitud === 0 && data.longitud === 0)) {
+        if (!payloadToSave.latitud || !payloadToSave.longitud || (payloadToSave.latitud === 0 && payloadToSave.longitud === 0)) {
             return { success: false, error: 'Invalid zero coords' };
         }
 
-        // C) Timestamp Client vs Server (Anti-replay)
-        if (Math.abs(now - data.timestamp) > this.MAX_Time_DRIFT_MS) {
-            this.logger.warn(`⏳ Descarte por timestamp lejano: ${data.timestamp} vs ${now}`);
-            // return { success: false, error: 'Timestamp drill' }; // Opcional: strict
-        }
-
-        // D) Duplicado exacto (Client TS repetido)
-        if (data.timestamp <= session.last_client_ts) {
+        if (payloadToSave.timestamp <= session.last_client_ts) {
             return { success: true, info: 'Duplicate ignored' };
         }
 
-        // E) Precisión (Accuracy)
-        const acc = data.precision_metros || 100;
+        const acc = payloadToSave.precision_metros || 50;
         if (acc > session.config.accuracy_threshold) {
-            // this.logger.debug(`🎯 Descarte por precisión baja: ${acc}m`);
             return { success: false, error: 'Low accuracy' };
         }
 
-        // F) Velocidad excesiva
-        if (data.velocidad && data.velocidad > this.SPEED_LIMIT_KMH) {
+        // Calcular velocidad en km/h (si viene en m/s en `velocidad`, convertir a km/h)
+        const speedKmh = payloadToSave.velocidad_kmh != null
+            ? Number(payloadToSave.velocidad_kmh)
+            : (payloadToSave.velocidad != null ? Math.round(Number(payloadToSave.velocidad) * 3.6 * 10) / 10 : 0);
+
+        if (speedKmh > this.SPEED_LIMIT_KMH) {
             return { success: false, error: 'Impossible speed' };
         }
 
         // --- PUNTO VÁLIDO ---
-        session.last_client_ts = data.timestamp;
+        session.last_client_ts = payloadToSave.timestamp;
         session.last_update_ts = now;
+
+        const estadoMovimiento = speedKmh >= 5 ? 'en_movimiento' : 'detenido';
 
         const payloadVisual = {
             empleado_id: empleadoId,
-            lat: data.latitud,
-            lng: data.longitud,
-            ts: data.timestamp,
-            speed: data.velocidad,
-            batt: data.bateria,
-            acc: data.precision_metros,
+            supervisor_id: empleadoId,
+            ejecucion_id: payloadToSave.ejecucion_id ?? null,
+            lat: payloadToSave.latitud,
+            lng: payloadToSave.longitud,
+            ts: payloadToSave.timestamp,
+            speed: payloadToSave.velocidad ?? (speedKmh / 3.6),
+            velocidad_kmh: speedKmh,
+            heading: payloadToSave.heading ?? null,
+            batt: payloadToSave.bateria ?? null,
+            acc: payloadToSave.precision_metros ?? null,
+            en_movimiento: payloadToSave.en_movimiento ?? (speedKmh >= 5),
+            estado_movimiento: estadoMovimiento,
+            red: payloadToSave.red ?? null,
             type: 'visual'
         };
 
-        // 3. 📡 BROADCAST VISUAL (A todos los interesados)
-        // Se envía SIEMPRE para animación fluida en el mapa
+        // 3. 📡 BROADCAST VISUAL EN TIEMPO REAL
         this.server.to('tracking_dashboard').emit('location_visual', payloadVisual);
         this.server.to(`tracking_employee_${empleadoId}`).emit('location_visual', payloadVisual);
 
+        // Alerta de exceso de velocidad (throttle cada 60s por supervisor)
+        if (speedKmh > this.ALERT_SPEED_KMH) {
+            const lastAlert = this.lastSpeedAlertAt.get(empleadoId) || 0;
+            if (now - lastAlert > 60000) {
+                this.lastSpeedAlertAt.set(empleadoId, now);
+                this.server.to('tracking_dashboard').emit('supervision_alerta', {
+                    tipo: 'exceso_velocidad',
+                    supervisor_id: empleadoId,
+                    ejecucion_id: payloadToSave.ejecucion_id ?? null,
+                    velocidad_kmh: speedKmh,
+                    limite: this.ALERT_SPEED_KMH,
+                    lat: payloadToSave.latitud,
+                    lng: payloadToSave.longitud,
+                    ts: now,
+                });
+            }
+        }
+
         // 4. 💾 PERSISTENCIA (Throttled / Adaptativa)
-
-        const dist = this.calculateDistance(session.last_saved_lat, session.last_saved_lng, data.latitud, data.longitud);
+        const dist = this.calculateDistance(session.last_saved_lat, session.last_saved_lng, payloadToSave.latitud, payloadToSave.longitud);
         const timeDiff = now - session.last_saved_at;
-
-        // Reglas de guardado:
-        // 1. Distancia significativa (> config)
-        // 2. Tiempo límite excedido (> config + buffer)
-        // 3. Evento especial (Boton panico, etc - no cubierto aqui, vendría en data.evento)
-
         const shouldSave = (dist > session.config.min_distance) || (timeDiff > session.config.min_interval);
 
         if (shouldSave) {
-            // Actualizar estado de persistencia
             session.last_saved_at = now;
-            session.last_saved_lat = data.latitud;
-            session.last_saved_lng = data.longitud;
+            session.last_saved_lat = payloadToSave.latitud;
+            session.last_saved_lng = payloadToSave.longitud;
 
-            // Emitir evento "persisted" para que el dashboard marque "punto fijo"
             this.server.to(`tracking_employee_${empleadoId}`).emit('location_persisted', {
                 ...payloadVisual,
                 type: 'persisted'
             });
 
-            // Guardar en BD (Async fire-and-forget)
-            this.ubicacionesService.registrar(data).catch(err =>
+            this.ubicacionesService.registrar(payloadToSave).catch(err =>
                 this.logger.error(`Error DB Save: ${err.message}`)
             );
         }
 
-        return { success: true };
+        return { success: true, velocidad_kmh: speedKmh };
+    }
+
+    // --- EVENTOS DE SUPERVISIÓN EN TIEMPO REAL HACIA EL DASHBOARD ---
+    @OnEvent('supervision.ruta_estado')
+    onRutaEstado(payload: any) {
+        this.server?.to('tracking_dashboard').emit('supervision_ruta_estado', payload);
+    }
+
+    @OnEvent('supervision.visita_iniciada')
+    onVisitaIniciada(payload: any) {
+        this.server?.to('tracking_dashboard').emit('supervision_visita_iniciada', payload);
+    }
+
+    @OnEvent('supervision.revista_completada')
+    onRevistaCompletada(payload: any) {
+        this.server?.to('tracking_dashboard').emit('supervision_revista_completada', payload);
+    }
+
+    @OnEvent('supervision.exceso_velocidad')
+    onExcesoVelocidad(payload: any) {
+        this.server?.to('tracking_dashboard').emit('supervision_alerta', { tipo: 'exceso_velocidad', ...payload });
+    }
+
+    @OnEvent('supervision.novedad')
+    onNovedad(payload: any) {
+        this.server?.to('tracking_dashboard').emit('supervision_alerta', { tipo: payload.panico ? 'panico' : 'novedad', ...payload });
+    }
+
+    @OnEvent('supervision.novedad_resuelta')
+    onNovedadResuelta(payload: any) {
+        this.server?.to('tracking_dashboard').emit('supervision_novedad_resuelta', payload);
     }
 
     /**

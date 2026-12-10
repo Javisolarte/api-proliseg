@@ -7,6 +7,7 @@ import { analizarAsistenciaIA } from '../asistencias/utils/ia.util';
 import { BotonPanicoService } from '../boton-panico/boton-panico.service';
 import { UbicacionesService } from '../ubicaciones/ubicaciones.service';
 import { ControlRondasService } from '../control-rondas/control-rondas.service';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import {
     ActivarMiPanicoDto,
     RegistrarMiUbicacionDto,
@@ -51,7 +52,8 @@ export class AutoservicioService {
         private readonly gemini: GeminiService,
         private readonly panicoService: BotonPanicoService,
         private readonly ubicacionesService: UbicacionesService,
-        private readonly controlRondasService: ControlRondasService
+        private readonly controlRondasService: ControlRondasService,
+        private readonly events: EventEmitter2
     ) { }
 
     // ------------------------------------------------------------------
@@ -884,9 +886,9 @@ export class AutoservicioService {
         }
 
         const rolNorm = (empBasic.rol || empBasic.cargo_oficial || '').toString().toLowerCase();
-        const esTecnico = rolNorm === 'tecnico' || rolNorm === 'técnico';
+        const esMovil = rolNorm === 'tecnico' || rolNorm === 'técnico' || rolNorm.includes('supervisor');
 
-        if (puesto && distancia > 1000 && !esTecnico) {
+        if (puesto && distancia > 1000 && !esMovil) {
             throw new ForbiddenException(`Estás fuera del rango permitido (${Math.round(distancia)}m). Máximo 1000m.`);
         }
 
@@ -1030,9 +1032,9 @@ export class AutoservicioService {
         }
 
         const rolNormSalida = (empBasic.rol || empBasic.cargo_oficial || '').toString().toLowerCase();
-        const esTecnicoSalida = rolNormSalida === 'tecnico' || rolNormSalida === 'técnico';
+        const esMovilSalida = rolNormSalida === 'tecnico' || rolNormSalida === 'técnico' || rolNormSalida.includes('supervisor');
 
-        if (puesto && distancia > 1000 && !esTecnicoSalida) throw new ForbiddenException(`Estás demasiado lejos (${Math.round(distancia)}m). Máximo 1000m.`);
+        if (puesto && distancia > 1000 && !esMovilSalida) throw new ForbiddenException(`Estás demasiado lejos (${Math.round(distancia)}m). Máximo 1000m.`);
 
         // 6. Observaciones e IA
         let nuevasObservaciones = (asistencia.observaciones || '') + ' | Salida: ' + obsSalida;
@@ -1659,24 +1661,24 @@ export class AutoservicioService {
     }
 
     /**
-     * Inicia la supervisiÃ³n de ruta
+     * Inicia la supervision de ruta
      */
     async iniciarSupervision(dto: IniciarSupervisionDto, supervisorId: number) {
         const supabase = this.supabaseService.getClient();
 
-        // 1. Verificar que no tenga supervisiÃ³n activa
+        // 1. Verificar que no tenga supervision activa
         const { data: activa } = await supabase
             .from('rutas_supervision_ejecucion')
             .select('id')
             .eq('supervisor_id', supervisorId)
-            .in('estado', ['iniciada', 'en_progreso'])
+            .in('estado', ['iniciada', 'en_progreso', 'pausada'])
             .maybeSingle();
 
         if (activa) {
-            throw new BadRequestException('Ya tienes una supervisiÃ³n en progreso. FinalÃ­zala antes de iniciar otra.');
+            throw new BadRequestException('Ya tienes una supervision en progreso. Finalizala antes de iniciar otra.');
         }
 
-        // 2. Verificar asignaciÃ³n
+        // 2. Verificar asignacion
         const { data: asignacion } = await supabase
             .from('rutas_supervision_asignacion')
             .select('*, vehiculos(id)')
@@ -1686,13 +1688,19 @@ export class AutoservicioService {
             .single();
 
         if (!asignacion) {
-            throw new NotFoundException('AsignaciÃ³n de ruta no encontrada o no autorizada');
+            throw new NotFoundException('Asignacion de ruta no encontrada o no autorizada');
         }
 
         const vehiculo = Array.isArray(asignacion.vehiculos) ? asignacion.vehiculos[0] : asignacion.vehiculos;
         const vehiculoId = dto.vehiculo_id || asignacion.vehiculo_id || vehiculo?.id;
 
-        // 3. Crear ejecuciÃ³n
+        // 3. Total de puntos de la ruta
+        const { count: totalPuntos } = await supabase
+            .from('rutas_supervision_puntos')
+            .select('*', { count: 'exact', head: true })
+            .eq('ruta_id', asignacion.ruta_id);
+
+        // 4. Crear ejecucion
         const { data: ejecucion, error } = await supabase
             .from('rutas_supervision_ejecucion')
             .insert({
@@ -1700,68 +1708,135 @@ export class AutoservicioService {
                 supervisor_id: supervisorId,
                 vehiculo_id: vehiculoId,
                 fecha_inicio: new Date().toISOString(),
-                estado: 'en_progreso'
+                estado: 'en_progreso',
+                latitud_inicio: dto.latitud_inicio ?? null,
+                longitud_inicio: dto.longitud_inicio ?? null,
+                puntos_totales: totalPuntos || 0
             })
             .select()
             .single();
 
         if (error) throw error;
 
-        // 4. Registrar evento de inicio
+        // 5. Evento de inicio
         await supabase.from('rutas_supervision_eventos').insert({
             ejecucion_id: ejecucion.id,
-            tipo_evento: 'gps',
-            lat: dto.latitud_inicio,
-            lng: dto.longitud_inicio,
-            observacion: 'SupervisiÃ³n iniciada'
+            empleado_id: supervisorId,
+            tipo_evento: 'inicio_ruta',
+            lat: dto.latitud_inicio ?? null,
+            lng: dto.longitud_inicio ?? null,
+            observacion: 'Supervision iniciada'
+        });
+
+        this.events.emit('supervision.ruta_estado', {
+            supervisor_id: supervisorId,
+            ejecucion_id: ejecucion.id,
+            estado: 'en_progreso',
+            ruta_id: asignacion.ruta_id,
+            vehiculo_id: vehiculoId || null
         });
 
         return {
             ejecucion_id: ejecucion.id,
             estado: ejecucion.estado,
             fecha_inicio: ejecucion.fecha_inicio,
-            mensaje: 'SupervisiÃ³n iniciada correctamente. Buen recorrido!'
+            mensaje: 'Supervision iniciada correctamente. Buen recorrido!'
         };
     }
 
     /**
-     * Registra ubicaciÃ³n GPS del supervisor
+     * Registra ubicacion GPS del supervisor (HTTP / sincronizacion offline).
+     * El tiempo real principal viaja por WebSocket (/ubicaciones).
      */
     async registrarUbicacion(dto: RegistrarUbicacionSupervisorDto, supervisorId: number) {
         const supabase = this.supabaseService.getClient();
 
-        // Verificar que la ejecuciÃ³n pertenezca al supervisor
-        const { data: ejecucion } = await supabase
-            .from('rutas_supervision_ejecucion')
-            .select('id')
-            .eq('id', dto.ejecucion_id)
-            .eq('supervisor_id', supervisorId)
-            .single();
-
-        if (!ejecucion) {
-            throw new NotFoundException('EjecuciÃ³n no encontrada');
+        let ejecucionId: number | null = dto.ejecucion_id || null;
+        if (ejecucionId) {
+            const { data: ejecucion } = await supabase
+                .from('rutas_supervision_ejecucion')
+                .select('id')
+                .eq('id', ejecucionId)
+                .eq('supervisor_id', supervisorId)
+                .maybeSingle();
+            if (!ejecucion) throw new NotFoundException('Ejecucion no encontrada');
+        } else {
+            const { data: activa } = await supabase
+                .from('rutas_supervision_ejecucion')
+                .select('id')
+                .eq('supervisor_id', supervisorId)
+                .in('estado', ['iniciada', 'en_progreso', 'pausada'])
+                .maybeSingle();
+            ejecucionId = activa?.id || null;
         }
 
-        // Registrar evento GPS
+        const velKmh = Number(dto.velocidad_kmh || 0);
+        const tipo = dto.tipo_evento || 'gps';
+
         const { data, error } = await supabase
-            .from('rutas_supervision_eventos')
+            .from('empleado_ubicaciones')
             .insert({
-                ejecucion_id: dto.ejecucion_id,
-                tipo_evento: dto.tipo_evento || 'gps',
-                lat: dto.latitud,
-                lng: dto.longitud,
-                observacion: dto.observacion
+                empleado_id: supervisorId,
+                ejecucion_id: ejecucionId,
+                latitud: dto.latitud,
+                longitud: dto.longitud,
+                precision_metros: dto.precision ?? null,
+                velocidad: velKmh / 3.6, // se guarda en m/s (igual que vigilantes)
+                bateria: dto.bateria ?? null,
+                heading: dto.heading ?? null,
+                red: dto.red ?? null,
+                origen: 'app',
+                evento: tipo === 'gps' ? 'tracking' : tipo,
+                ...(dto.timestamp ? { created_at: new Date(dto.timestamp).toISOString() } : {})
             })
-            .select()
+            .select('id')
             .single();
 
         if (error) throw error;
 
+        // Eventos especiales (llegada, salida, detencion, incidencia...) quedan en la linea de tiempo de la ruta
+        if (ejecucionId && tipo !== 'gps') {
+            await supabase.from('rutas_supervision_eventos').insert({
+                ejecucion_id: ejecucionId,
+                empleado_id: supervisorId,
+                tipo_evento: tipo,
+                lat: dto.latitud,
+                lng: dto.longitud,
+                velocidad_kmh: velKmh,
+                bateria: dto.bateria ?? null,
+                observacion: dto.observacion ?? null
+            });
+        }
+
+        // Alerta de exceso de velocidad
+        const limite = Number(process.env.SUPERVISION_VELOCIDAD_MAX_KMH || 80);
+        if (velKmh > limite) {
+            await supabase.from('rutas_supervision_eventos').insert({
+                ejecucion_id: ejecucionId,
+                empleado_id: supervisorId,
+                tipo_evento: 'exceso_velocidad',
+                lat: dto.latitud,
+                lng: dto.longitud,
+                velocidad_kmh: velKmh,
+                observacion: `Exceso de velocidad: ${Math.round(velKmh)} km/h (limite ${limite} km/h)`
+            });
+            this.events.emit('supervision.exceso_velocidad', {
+                supervisor_id: supervisorId,
+                ejecucion_id: ejecucionId,
+                velocidad_kmh: velKmh,
+                limite,
+                lat: dto.latitud,
+                lng: dto.longitud
+            });
+        }
+
         return {
-            mensaje: 'UbicaciÃ³n registrada',
-            evento_id: data.id
+            mensaje: 'Ubicacion registrada',
+            evento_id: data.id,
+            ejecucion_id: ejecucionId
         };
     }
+
 
     /**
      * Valida si el supervisor estÃ¡ dentro del radio del puesto (Haversine)
@@ -1813,25 +1888,79 @@ export class AutoservicioService {
     }
 
     /**
-     * Crea minuta de ruta (supervisor en puesto)
+     * Crea la REVISTA de un puesto (minuta de ruta) con checklist granular, fotos,
+     * anexos, firmas, validacion de geocerca y orden de ruta.
      */
     async crearMinutaRuta(dto: CrearMinutaRutaDto, supervisorId: number) {
         const supabase = this.supabaseService.getClient();
 
-        // 1. Verificar ejecuciÃ³n
+        // 1. Verificar ejecucion
         const { data: ejecucion } = await supabase
             .from('rutas_supervision_ejecucion')
-            .select('id')
+            .select('id, ruta_asignacion_id')
             .eq('id', dto.ejecucion_id)
             .eq('supervisor_id', supervisorId)
-            .eq('estado', 'en_progreso')
-            .single();
+            .in('estado', ['iniciada', 'en_progreso', 'pausada'])
+            .maybeSingle();
 
         if (!ejecucion) {
-            throw new NotFoundException('SupervisiÃ³n activa no encontrada');
+            throw new NotFoundException('Supervision activa no encontrada');
         }
 
-        // 2. Crear minuta en minutas_rutas
+        // 2. Validacion de geocerca / orden (modo flexible con auditoria)
+        const ctx = await this.evaluarLlegada(dto.ejecucion_id, dto.puesto_id, dto.latitud, dto.longitud);
+        if (!ctx.dentro_geocerca && !dto.motivo_fuera_geocerca) {
+            throw new BadRequestException(
+                `Estas fuera de la geocerca (${ctx.distancia_metros ?? 'sin GPS'} m, maximo ${ctx.radio_permitido} m). Registra el motivo (motivo_fuera_geocerca) para continuar.`
+            );
+        }
+        if (ctx.fuera_de_orden && !dto.motivo_fuera_orden) {
+            throw new BadRequestException(
+                `Fuera de orden de ruta: debias visitar primero "${ctx.esperado_puesto_nombre}". Registra el motivo (motivo_fuera_orden) para continuar.`
+            );
+        }
+
+        // 3. Calificacion del checklist
+        const items = dto.check_items || [];
+        const norm = (r: string) => {
+            const v = String(r || '').toLowerCase();
+            if (v === 'na' || v === 'n/a' || v === 'no_aplica') return 'no_aplica';
+            if (v === 'no_cumple' || v === 'no' || v === 'falla') return 'no_cumple';
+            return 'cumple';
+        };
+        const cumplen = items.filter(i => norm(i.resultado) === 'cumple').length;
+        const noCumplen = items.filter(i => norm(i.resultado) === 'no_cumple').length;
+        const evaluables = cumplen + noCumplen;
+        const calificacion = evaluables > 0 ? Math.round((cumplen / evaluables) * 10000) / 100 : 100;
+
+        let estadoRevista = String(dto.estado_revista || '').toLowerCase().replace('cr\u00edtico', 'critico').replace('novedad', 'con_novedad').replace('con_con_novedad', 'con_novedad');
+        if (!['normal', 'con_novedad', 'critico'].includes(estadoRevista)) {
+            estadoRevista = noCumplen > 0 ? 'con_novedad' : 'normal';
+        }
+
+        // 4. Firmas
+        const [firmaSup, firmaVig] = await Promise.all([
+            this.guardarFirma(dto.firma_supervisor_base64, supervisorId, 'supervisor'),
+            this.guardarFirma(dto.firma_vigilante_base64, supervisorId, 'vigilante')
+        ]);
+
+        // 5. Tiempos
+        const ahora = new Date();
+        let horaLlegada: Date = dto.hora_llegada ? new Date(dto.hora_llegada) : ahora;
+        if (dto.visita_id) {
+            const { data: llegada } = await supabase
+                .from('rutas_supervision_eventos')
+                .select('fecha')
+                .eq('id', dto.visita_id)
+                .maybeSingle();
+            if (llegada?.fecha) {
+                const f = String(llegada.fecha);
+                horaLlegada = new Date(f.endsWith('Z') || f.includes('+') ? f : f + 'Z');
+            }
+        }
+        const duracionSeg = Math.max(0, Math.round((ahora.getTime() - horaLlegada.getTime()) / 1000));
+
+        // 6. Insertar revista
         const { data: minuta, error } = await supabase
             .from('minutas_rutas')
             .insert({
@@ -1841,110 +1970,286 @@ export class AutoservicioService {
                 tipo_chequeo_id: dto.tipo_chequeo_id,
                 detalle_operativo: dto.detalle_operativo,
                 novedades: dto.novedades,
-                mejoras_sugeridas: dto.mejoras_sugeridas
+                mejoras_sugeridas: dto.mejoras_sugeridas,
+                hora_llegada: horaLlegada.toISOString(),
+                hora_salida: ahora.toISOString(),
+                duracion_segundos: duracionSeg,
+                latitud: dto.latitud ?? null,
+                longitud: dto.longitud ?? null,
+                precision_metros: dto.precision_metros ?? null,
+                distancia_puesto_metros: ctx.distancia_metros,
+                dentro_geocerca: ctx.dentro_geocerca,
+                motivo_fuera_geocerca: ctx.dentro_geocerca ? null : dto.motivo_fuera_geocerca,
+                orden_esperado: ctx.orden_esperado,
+                orden_ejecutado: ctx.orden_ejecutado,
+                fuera_de_orden: ctx.fuera_de_orden,
+                motivo_fuera_orden: ctx.fuera_de_orden ? dto.motivo_fuera_orden : null,
+                vigilante_inspeccionado_id: dto.vigilante_inspeccionado_id ?? null,
+                vigilante_nombre: dto.vigilante_nombre ?? null,
+                estado_revista: estadoRevista,
+                calificacion_porcentaje: calificacion,
+                firma_supervisor_url: firmaSup,
+                firma_vigilante_url: firmaVig,
+                visible_para_cliente: dto.visible_para_cliente ?? false
             })
             .select()
             .single();
 
         if (error) throw error;
 
-        // 3. Guardar evidencias (fotos, audios)
-        if (dto.fotos && dto.fotos.length > 0) {
-            const evidenciasFotos = dto.fotos.map(url => ({
+        // 7. Evidencias (fotos, audios, anexos, firmas)
+        const evidencias: any[] = [];
+        (dto.fotos || []).forEach(url => evidencias.push({ minuta_id: minuta.id, tipo: 'foto', url }));
+        (dto.audios || []).forEach(url => evidencias.push({ minuta_id: minuta.id, tipo: 'audio', url }));
+        (dto.evidencias || []).forEach(ev => {
+            const tipo = ['foto', 'audio', 'video', 'documento', 'firma', 'anexo'].includes(String(ev.tipo)) ? ev.tipo : 'documento';
+            evidencias.push({
                 minuta_id: minuta.id,
-                tipo: 'foto',
-                url
-            }));
-            await supabase.from('minutas_rutas_evidencias').insert(evidenciasFotos);
-        }
-
-        if (dto.audios && dto.audios.length > 0) {
-            const evidenciasAudios = dto.audios.map(url => ({
-                minuta_id: minuta.id,
-                tipo: 'audio',
-                url
-            }));
-            await supabase.from('minutas_rutas_evidencias').insert(evidenciasAudios);
-        }
-
-        // 4. Registrar evento de llegada
-        await supabase.from('rutas_supervision_eventos').insert({
-            ejecucion_id: dto.ejecucion_id,
-            tipo_evento: 'llegada',
-            lat: dto.latitud,
-            lng: dto.longitud,
-            observacion: `Llegada a puesto ${dto.puesto_id}. Minuta creada.`
+                tipo,
+                url: ev.url,
+                nombre_archivo: ev.nombre_archivo ?? null,
+                mime_type: ev.mime_type ?? null,
+                tamano_bytes: ev.tamano_bytes ?? null,
+                descripcion: ev.descripcion ?? null,
+                latitud: dto.latitud ?? null,
+                longitud: dto.longitud ?? null
+            });
         });
+        if (firmaSup) evidencias.push({ minuta_id: minuta.id, tipo: 'firma', url: firmaSup, descripcion: 'Firma del supervisor' });
+        if (firmaVig) evidencias.push({ minuta_id: minuta.id, tipo: 'firma', url: firmaVig, descripcion: 'Firma del vigilante' });
+        if (evidencias.length) {
+            const { error: evErr } = await supabase.from('minutas_rutas_evidencias').insert(evidencias);
+            if (evErr) this.logger.warn(`Error guardando evidencias de revista ${minuta.id}: ${evErr.message}`);
+        }
 
-        // 5. [NUEVO] Guardar resultados del Checklist Granular
-        if (dto.check_items && dto.check_items.length > 0) {
-            const resultados = dto.check_items.map(res => ({
+        // 8. Resultados del checklist granular
+        if (items.length) {
+            const resultados = items.map(res => ({
                 minuta_id: minuta.id,
                 item_id: res.item_id,
-                resultado: res.resultado,
-                observacion: res.observacion
+                resultado: norm(res.resultado),
+                observacion: res.observacion ?? null
             }));
-            await supabase.from('minutas_rutas_check_resultados').insert(resultados);
+            const { error: chkErr } = await supabase.from('minutas_rutas_check_resultados').insert(resultados);
+            if (chkErr) this.logger.warn(`Error guardando checklist de revista ${minuta.id}: ${chkErr.message}`);
         }
 
-        // 6. [NUEVO] Crear entrada en "Minuta de Minutas" (tabla general)
-        try {
-            const { data: ejecucion } = await supabase
-                .from('rutas_supervision_ejecucion')
-                .select('supervisor_id, ruta_asignacion_id')
-                .eq('id', dto.ejecucion_id)
-                .single();
+        // 9. Evento de salida (la llegada ya se registro en iniciarVisitaPuesto)
+        if (!dto.visita_id) {
+            await supabase.from('rutas_supervision_eventos').insert({
+                ejecucion_id: dto.ejecucion_id,
+                empleado_id: supervisorId,
+                puesto_id: dto.puesto_id,
+                tipo_evento: 'llegada',
+                lat: dto.latitud ?? null,
+                lng: dto.longitud ?? null,
+                observacion: `Llegada a puesto ${dto.puesto_id}. Revista creada.`
+            });
+        }
+        await supabase.from('rutas_supervision_eventos').insert({
+            ejecucion_id: dto.ejecucion_id,
+            empleado_id: supervisorId,
+            puesto_id: dto.puesto_id,
+            tipo_evento: 'salida',
+            lat: dto.latitud ?? null,
+            lng: dto.longitud ?? null,
+            observacion: `Revista #${minuta.id} finalizada (${estadoRevista}, ${calificacion}%)`
+        });
 
+        // 10. Espejo en "Minuta General" del puesto
+        try {
             const { data: asignacion } = await supabase
                 .from('rutas_supervision_asignacion')
                 .select('turno_id')
-                .eq('id', ejecucion?.ruta_asignacion_id)
-                .single();
+                .eq('id', ejecucion.ruta_asignacion_id)
+                .maybeSingle();
 
-            const { data: usuario } = await supabase
-                .from('usuarios_externos')
-                .select('id')
-                .eq('empleado_id', supervisorId)
-                .single();
+            const { data: emp } = await supabase
+                .from('empleados')
+                .select('usuario_id')
+                .eq('id', supervisorId)
+                .maybeSingle();
 
-            // Crear resumen de checklist para la minuta general
-            let resumenCheck = '';
-            if (dto.check_items && dto.check_items.length > 0) {
-                const cumplidos = dto.check_items.filter(i => i.resultado === 'cumple').length;
-                const noCumplidos = dto.check_items.filter(i => i.resultado === 'no_cumple').length;
-                resumenCheck = ` [Checklist: ${cumplidos} OK, ${noCumplidos} Fallos]`;
-            }
+            const urlsFotos = evidencias.filter(e => e.tipo === 'foto').map(e => e.url);
+            const urlsAnexos = evidencias.filter(e => ['audio', 'documento', 'anexo', 'video'].includes(e.tipo)).map(e => e.url);
 
             await supabase.from('minutas').insert({
-                creada_por: usuario?.id,
+                creada_por: emp?.usuario_id,
                 turno_id: asignacion?.turno_id,
                 puesto_id: dto.puesto_id,
                 fecha: new Date().toISOString().split('T')[0],
                 hora: new Date().toLocaleTimeString('en-US', { hour12: false }),
-                novedades: `[SUPERVISOR] ${dto.detalle_operativo}. ${dto.novedades || ''}${resumenCheck}`,
-                fotos: dto.fotos || [],
+                novedades: `[REVISTA SUPERVISOR] ${dto.detalle_operativo}. ${dto.novedades || ''} [Checklist: ${cumplen} OK, ${noCumplen} fallos, ${calificacion}%]`,
+                fotos: urlsFotos,
                 videos: [],
-                adjuntos: dto.audios || []
+                adjuntos: urlsAnexos,
+                visible_para_cliente: dto.visible_para_cliente ?? false
             });
         } catch (e) {
-            console.error('Error creando minuta de minutas:', e);
-            // No bloqueamos el proceso principal
+            this.logger.warn(`No se pudo espejar la revista en minutas: ${e.message}`);
         }
+
+        // 11. Notificar a la central en tiempo real
+        this.events.emit('supervision.revista_completada', {
+            revista_id: minuta.id,
+            supervisor_id: supervisorId,
+            ejecucion_id: dto.ejecucion_id,
+            puesto_id: dto.puesto_id,
+            puesto_nombre: ctx.puesto_nombre,
+            estado_revista: estadoRevista,
+            calificacion,
+            dentro_geocerca: ctx.dentro_geocerca,
+            fuera_de_orden: ctx.fuera_de_orden,
+            fotos: evidencias.filter(e => e.tipo === 'foto').length
+        });
 
         return {
             minuta_id: minuta.id,
-            mensaje: 'Minuta creada correctamente',
-            fecha_creacion: minuta.created_at
+            revista_id: minuta.id,
+            mensaje: 'Revista registrada correctamente',
+            fecha_creacion: minuta.created_at,
+            estado_revista: estadoRevista,
+            calificacion_porcentaje: calificacion,
+            dentro_geocerca: ctx.dentro_geocerca,
+            fuera_de_orden: ctx.fuera_de_orden,
+            evidencias: evidencias.length
         };
     }
 
     /**
-     * Finaliza la supervisiÃ³n
+     * Vigilantes asignados o en turno en un puesto (para seleccionar a quien se pasa revista)
+     */
+    async getVigilantesEnPuesto(puestoId: number) {
+        const supabase = this.supabaseService.getClient();
+        const hoy = this.hoyColombia();
+
+        const { data: asignados } = await supabase
+            .from('asignacion_guardas_puesto')
+            .select('id, cargo, empleado:empleado_id(id, nombre_completo, cedula, telefono, foto_perfil_url)')
+            .eq('puesto_id', puestoId)
+            .eq('activo', true);
+
+        const { data: turnosHoy } = await supabase
+            .from('turnos')
+            .select('id, hora_inicio, hora_fin, empleado:empleado_id(id, nombre_completo, cedula, telefono, foto_perfil_url)')
+            .eq('puesto_id', puestoId)
+            .eq('fecha', hoy);
+
+        const mapa = new Map<number, any>();
+        for (const a of asignados || []) {
+            const e: any = Array.isArray(a.empleado) ? a.empleado[0] : a.empleado;
+            if (e?.id) {
+                mapa.set(e.id, { ...e, cargo: a.cargo || 'Vigilante', en_turno_hoy: false });
+            }
+        }
+        for (const t of turnosHoy || []) {
+            const e: any = Array.isArray(t.empleado) ? t.empleado[0] : t.empleado;
+            if (e?.id) {
+                const prev = mapa.get(e.id) || e;
+                mapa.set(e.id, {
+                    ...prev,
+                    en_turno_hoy: true,
+                    turno_horario: `${t.hora_inicio || ''} - ${t.hora_fin || ''}`.trim()
+                });
+            }
+        }
+
+        return Array.from(mapa.values());
+    }
+
+    /**
+     * Lista de revistas para la Central (filtros: fecha, supervisor, puesto, estado, ejecucion)
+     */
+    async listarRevistas(filtros: { fecha_desde?: string; fecha_hasta?: string; supervisor_id?: number; puesto_id?: number; estado?: string; ejecucion_id?: number; limit?: number }) {
+        const supabase = this.supabaseService.getClient();
+        let q = supabase
+            .from('minutas_rutas')
+            .select(`
+                id, ejecucion_id, supervisor_id, puesto_id, created_at, hora_llegada, hora_salida, duracion_segundos,
+                estado_revista, calificacion_porcentaje, dentro_geocerca, distancia_puesto_metros, fuera_de_orden,
+                novedades, detalle_operativo, vigilante_nombre, visible_para_cliente, resuelta,
+                supervisor:empleados!supervisor_id(id, nombre_completo, foto_perfil_url),
+                puesto:puestos_trabajo(id, nombre, ciudad),
+                tipo_chequeo:tipos_chequeo(id, nombre),
+                evidencias:minutas_rutas_evidencias(id, tipo)
+            `)
+            .order('created_at', { ascending: false })
+            .limit(filtros.limit || 300);
+
+        if (filtros.supervisor_id) q = q.eq('supervisor_id', filtros.supervisor_id);
+        if (filtros.puesto_id) q = q.eq('puesto_id', filtros.puesto_id);
+        if (filtros.estado) q = q.eq('estado_revista', filtros.estado);
+        if (filtros.ejecucion_id) q = q.eq('ejecucion_id', filtros.ejecucion_id);
+        if (filtros.fecha_desde) q = q.gte('created_at', filtros.fecha_desde);
+        if (filtros.fecha_hasta) q = q.lte('created_at', `${filtros.fecha_hasta}T23:59:59`);
+
+        const { data, error } = await q;
+        if (error) throw error;
+
+        return (data || []).map((r: any) => {
+            const evs: any[] = r.evidencias || [];
+            return {
+                ...r,
+                supervisor: Array.isArray(r.supervisor) ? r.supervisor[0] : r.supervisor,
+                puesto: Array.isArray(r.puesto) ? r.puesto[0] : r.puesto,
+                tipo_chequeo: Array.isArray(r.tipo_chequeo) ? r.tipo_chequeo[0] : r.tipo_chequeo,
+                total_fotos: evs.filter(e => e.tipo === 'foto').length,
+                total_anexos: evs.filter(e => ['documento', 'anexo', 'audio', 'video'].includes(e.tipo)).length,
+                evidencias: undefined
+            };
+        });
+    }
+
+    /**
+     * Dossier completo de una revista (checklist, fotos, anexos, firmas, GPS)
+     */
+    async getRevistaDetalle(id: number) {
+        const supabase = this.supabaseService.getClient();
+        const { data, error } = await supabase
+            .from('minutas_rutas')
+            .select(`
+                *,
+                supervisor:empleados!supervisor_id(id, nombre_completo, foto_perfil_url, telefono),
+                puesto:puestos_trabajo(id, nombre, direccion, ciudad, latitud, longitud),
+                tipo_chequeo:tipos_chequeo(id, nombre, descripcion),
+                evidencias:minutas_rutas_evidencias(*),
+                resultados:minutas_rutas_check_resultados(*, item:tipos_chequeo_items(id, pregunta, descripcion, obligatorio, orden))
+            `)
+            .eq('id', id)
+            .maybeSingle();
+
+        if (error) throw error;
+        if (!data) throw new NotFoundException('Revista no encontrada');
+
+        const d: any = data;
+        d.supervisor = Array.isArray(d.supervisor) ? d.supervisor[0] : d.supervisor;
+        d.puesto = Array.isArray(d.puesto) ? d.puesto[0] : d.puesto;
+        d.tipo_chequeo = Array.isArray(d.tipo_chequeo) ? d.tipo_chequeo[0] : d.tipo_chequeo;
+        (d.resultados || []).sort((a: any, b: any) => (a.item?.orden || 0) - (b.item?.orden || 0));
+        return d;
+    }
+
+    /** La central resuelve/cierra una revista con novedad */
+    async resolverRevista(id: number, resolucion: string, usuarioId: number) {
+        const supabase = this.supabaseService.getClient();
+        const { data, error } = await supabase
+            .from('minutas_rutas')
+            .update({ resuelta: true, resolucion_central: resolucion, resuelta_por: usuarioId, resuelta_at: new Date().toISOString() })
+            .eq('id', id)
+            .select()
+            .single();
+        if (error) throw error;
+        return data;
+    }
+
+
+    /**
+     * Finaliza la supervision y calcula estadisticas del recorrido
      */
     async finalizarSupervision(dto: FinalizarSupervisionDto, supervisorId: number) {
         const supabase = this.supabaseService.getClient();
 
-        // 1. Obtener ejecuciÃ³n
+        // 1. Obtener ejecucion
         const { data: ejecucion } = await supabase
             .from('rutas_supervision_ejecucion')
             .select(`
@@ -1961,29 +2266,16 @@ export class AutoservicioService {
             .single();
 
         if (!ejecucion) {
-            throw new NotFoundException('No tienes supervisiÃ³n activa');
+            throw new NotFoundException('No tienes supervision activa');
         }
 
-        // 2. Actualizar estado
         const fechaFin = new Date();
-        const { error } = await supabase
-            .from('rutas_supervision_ejecucion')
-            .update({
-                fecha_fin: fechaFin.toISOString(),
-                estado: 'finalizada'
-            })
-            .eq('id', dto.ejecucion_id);
-
-        if (error) throw error;
-
-        // 3. Calcular duraciÃ³n
-        const fechaInicio = new Date(ejecucion.fecha_inicio);
-        const duracionMs = fechaFin.getTime() - fechaInicio.getTime();
-        const duracionMinutos = Math.floor(duracionMs / 60000);
+        const fechaInicio = new Date(String(ejecucion.fecha_inicio).endsWith('Z') ? ejecucion.fecha_inicio : ejecucion.fecha_inicio + 'Z');
+        const duracionMinutos = Math.floor((fechaFin.getTime() - fechaInicio.getTime()) / 60000);
         const horas = Math.floor(duracionMinutos / 60);
         const minutos = duracionMinutos % 60;
 
-        // 4. Contar puntos y minutas
+        // 2. Conteos
         const asignacion: any = Array.isArray(ejecucion.rutas_supervision_asignacion)
             ? ejecucion.rutas_supervision_asignacion[0]
             : ejecucion.rutas_supervision_asignacion;
@@ -1993,23 +2285,78 @@ export class AutoservicioService {
             .select('*', { count: 'exact', head: true })
             .eq('ruta_id', asignacion.ruta_id);
 
-        const { count: minutasCreadas } = await supabase
+        const { data: revistas } = await supabase
             .from('minutas_rutas')
-            .select('*', { count: 'exact', head: true })
+            .select('puesto_id')
             .eq('ejecucion_id', dto.ejecucion_id);
+        const minutasCreadas = (revistas || []).length;
+        const puntosVisitados = new Set((revistas || []).map((r: any) => r.puesto_id)).size;
 
-        // 5. Registrar evento de finalizaciÃ³n
+        // 3. Estadisticas GPS del recorrido
+        const { data: ubs } = await supabase
+            .from('empleado_ubicaciones')
+            .select('latitud, longitud, velocidad, created_at')
+            .eq('empleado_id', supervisorId)
+            .gte('created_at', ejecucion.fecha_inicio)
+            .order('created_at', { ascending: true })
+            .limit(10000);
+
+        let distanciaM = 0;
+        let vMax = 0;
+        let vSum = 0;
+        let vCount = 0;
+        const puntosGps = ubs || [];
+        for (let i = 0; i < puntosGps.length; i++) {
+            const kmh = puntosGps[i].velocidad != null ? Number(puntosGps[i].velocidad) * 3.6 : 0;
+            vMax = Math.max(vMax, kmh);
+            if (kmh > 1) { vSum += kmh; vCount++; }
+            if (i > 0) {
+                distanciaM += calcularDistancia(
+                    parseFloat(puntosGps[i - 1].latitud), parseFloat(puntosGps[i - 1].longitud),
+                    parseFloat(puntosGps[i].latitud), parseFloat(puntosGps[i].longitud)
+                );
+            }
+        }
+        const distanciaKm = Math.round((distanciaM / 1000) * 100) / 100;
+        const vProm = vCount ? Math.round((vSum / vCount) * 10) / 10 : 0;
+        const cumplimiento = totalPuntos ? Math.min(100, Math.round((puntosVisitados / totalPuntos) * 10000) / 100) : 0;
+
+        // 4. Actualizar ejecucion
+        const { error } = await supabase
+            .from('rutas_supervision_ejecucion')
+            .update({
+                fecha_fin: fechaFin.toISOString(),
+                estado: 'finalizada',
+                latitud_fin: dto.latitud_fin ?? null,
+                longitud_fin: dto.longitud_fin ?? null,
+                distancia_total_km: distanciaKm,
+                velocidad_maxima_kmh: Math.round(vMax * 10) / 10,
+                velocidad_promedio_kmh: vProm,
+                puntos_totales: totalPuntos || 0,
+                puntos_visitados: puntosVisitados,
+                porcentaje_cumplimiento: cumplimiento,
+                observaciones_cierre: dto.observaciones ?? null
+            })
+            .eq('id', dto.ejecucion_id);
+
+        if (error) throw error;
+
+        // 5. Evento de finalizacion
         await supabase.from('rutas_supervision_eventos').insert({
             ejecucion_id: dto.ejecucion_id,
-            tipo_evento: 'gps',
-            lat: dto.latitud_fin,
-            lng: dto.longitud_fin,
-            observacion: 'SupervisiÃ³n finalizada'
+            empleado_id: supervisorId,
+            tipo_evento: 'fin_ruta',
+            lat: dto.latitud_fin ?? null,
+            lng: dto.longitud_fin ?? null,
+            observacion: 'Supervision finalizada' + (dto.observaciones ? `: ${dto.observaciones}` : '')
         });
 
-        const ruta: any = Array.isArray(asignacion.rutas_supervision)
-            ? asignacion.rutas_supervision[0]
-            : asignacion.rutas_supervision;
+        this.events.emit('supervision.ruta_estado', {
+            supervisor_id: supervisorId,
+            ejecucion_id: dto.ejecucion_id,
+            estado: 'finalizada',
+            porcentaje_cumplimiento: cumplimiento
+        });
 
         return {
             ejecucion_id: ejecucion.id,
@@ -2019,11 +2366,16 @@ export class AutoservicioService {
             duracion_minutos: duracionMinutos,
             duracion_formateada: `${horas}h ${minutos}m`,
             total_puntos: totalPuntos || 0,
-            puntos_visitados: minutasCreadas || 0,
-            minutas_creadas: minutasCreadas || 0,
-            mensaje: 'âœ… SupervisiÃ³n finalizada correctamente. Â¡Buen trabajo!'
+            puntos_visitados: puntosVisitados,
+            minutas_creadas: minutasCreadas,
+            porcentaje_cumplimiento: cumplimiento,
+            distancia_total_km: distanciaKm,
+            velocidad_maxima_kmh: Math.round(vMax * 10) / 10,
+            velocidad_promedio_kmh: vProm,
+            mensaje: 'Supervision finalizada correctamente. Buen trabajo!'
         };
     }
+
 
     /**
      * Consulta historial de supervisiones del supervisor
@@ -2034,67 +2386,61 @@ export class AutoservicioService {
         let query = supabase
             .from('rutas_supervision_ejecucion')
             .select(`
-                id,
-                fecha_inicio,
-                fecha_fin,
-                estado,
-                rutas_supervision_asignacion (
-                    rutas_supervision (
-                        nombre
-                    )
+                id, fecha_inicio, fecha_fin, estado,
+                distancia_total_km, velocidad_maxima_kmh, velocidad_promedio_kmh,
+                puntos_totales, puntos_visitados, porcentaje_cumplimiento,
+                vehiculo:vehiculos(id, placa, tipo),
+                asignacion:rutas_supervision_asignacion(
+                    ruta:rutas_supervision(id, nombre)
                 )
             `)
             .eq('supervisor_id', supervisorId)
             .order('fecha_inicio', { ascending: false });
 
-        if (dto.fecha_desde) {
-            query = query.gte('fecha_inicio', dto.fecha_desde);
-        }
-        if (dto.fecha_hasta) {
-            query = query.lte('fecha_inicio', dto.fecha_hasta);
-        }
-        if (dto.estado) {
-            query = query.eq('estado', dto.estado);
-        }
-
-        const limit = dto.limit || 20;
-        query = query.limit(limit);
+        if (dto.fecha_desde) query = query.gte('fecha_inicio', dto.fecha_desde);
+        if (dto.fecha_hasta) query = query.lte('fecha_inicio', dto.fecha_hasta);
+        if (dto.estado) query = query.eq('estado', dto.estado);
+        query = query.limit(dto.limit || 20);
 
         const { data, error } = await query;
         if (error) throw error;
 
-        // Formatear respuesta
-        return Promise.all(data.map(async (ej) => {
-            const asignacion: any = Array.isArray(ej.rutas_supervision_asignacion)
-                ? ej.rutas_supervision_asignacion[0]
-                : ej.rutas_supervision_asignacion;
-            const ruta: any = Array.isArray(asignacion?.rutas_supervision)
-                ? asignacion.rutas_supervision[0]
-                : asignacion?.rutas_supervision;
+        const ids = (data || []).map((e: any) => e.id);
+        const revistasPorEjec = new Map<number, number>();
+        if (ids.length) {
+            const { data: revs } = await supabase.from('minutas_rutas').select('ejecucion_id').in('ejecucion_id', ids);
+            (revs || []).forEach((r: any) => revistasPorEjec.set(r.ejecucion_id, (revistasPorEjec.get(r.ejecucion_id) || 0) + 1));
+        }
 
-            // Contar minutas
-            const { count: minutas } = await supabase
-                .from('minutas_rutas')
-                .select('*', { count: 'exact', head: true })
-                .eq('ejecucion_id', ej.id);
-
-            const duracion = ej.fecha_fin
-                ? this.calcularDuracion(ej.fecha_inicio, ej.fecha_fin)
-                : 'En progreso';
+        return (data || []).map((ej: any) => {
+            const asignacion: any = Array.isArray(ej.asignacion) ? ej.asignacion[0] : ej.asignacion;
+            const ruta: any = Array.isArray(asignacion?.ruta) ? asignacion.ruta[0] : asignacion?.ruta;
+            const veh: any = Array.isArray(ej.vehiculo) ? ej.vehiculo[0] : ej.vehiculo;
+            const revistas = revistasPorEjec.get(ej.id) || 0;
 
             return {
                 ejecucion_id: ej.id,
                 ruta_nombre: ruta?.nombre || 'N/A',
-                fecha: new Date(ej.fecha_inicio).toISOString().split('T')[0],
-                hora_inicio: new Date(ej.fecha_inicio).toLocaleTimeString(),
-                hora_fin: ej.fecha_fin ? new Date(ej.fecha_fin).toLocaleTimeString() : null,
+                fecha: String(ej.fecha_inicio).split('T')[0],
+                fecha_inicio: ej.fecha_inicio,
+                fecha_fin: ej.fecha_fin,
+                hora_inicio: String(ej.fecha_inicio).substring(11, 19),
+                hora_fin: ej.fecha_fin ? String(ej.fecha_fin).substring(11, 19) : null,
                 estado: ej.estado,
-                duracion,
-                puntos_visitados: minutas || 0,
-                minutas_creadas: minutas || 0
+                duracion: ej.fecha_fin ? this.calcularDuracion(ej.fecha_inicio, ej.fecha_fin) : 'En progreso',
+                puntos_totales: ej.puntos_totales || 0,
+                puntos_visitados: ej.puntos_visitados || revistas,
+                minutas_creadas: revistas,
+                revistas,
+                porcentaje_cumplimiento: ej.porcentaje_cumplimiento || 0,
+                distancia_total_km: ej.distancia_total_km || 0,
+                velocidad_maxima_kmh: ej.velocidad_maxima_kmh || 0,
+                velocidad_promedio_kmh: ej.velocidad_promedio_kmh || 0,
+                vehiculo_placa: veh?.placa || null
             };
-        }));
+        });
     }
+
 
     /**
      * Generar reporte detallado de una supervisiÃ³n
@@ -2233,42 +2579,69 @@ export class AutoservicioService {
         };
     }
 
+    /** Fecha de hoy (YYYY-MM-DD) en zona horaria de Colombia (UTC-5) */
+    private hoyColombia(): string {
+        return new Date(Date.now() - 5 * 3600 * 1000).toISOString().split('T')[0];
+    }
+
     /**
      * Obtiene el turno activo del supervisor (turno de hoy)
-     * CORREGIDO: Busca en tabla turnos con fecha de hoy
      */
     async obtenerSupervisionActiva(supervisorId: number) {
         const supabase = this.supabaseService.getClient();
-        const hoy = new Date().toISOString().split('T')[0];
+        const hoy = this.hoyColombia();
 
-        // Buscar turno del supervisor para hoy
-        const { data: turno, error } = await supabase
+        const { data: turnos, error } = await supabase
             .from('turnos')
             .select('*')
             .eq('empleado_id', supervisorId)
             .eq('fecha', hoy)
-            .maybeSingle();
+            .order('hora_inicio', { ascending: true });
 
         if (error) throw error;
 
-        if (!turno) {
+        if (!turnos || turnos.length === 0) {
             throw new NotFoundException('No tienes turno programado para hoy');
         }
 
-        return turno;
+        // Si hay varios turnos hoy, preferir el que tiene ruta asignada activa
+        let turno: any = turnos[0];
+        if (turnos.length > 1) {
+            const ids = turnos.map((t: any) => t.id);
+            const { data: asigs } = await supabase
+                .from('rutas_supervision_asignacion')
+                .select('turno_id')
+                .in('turno_id', ids)
+                .eq('activo', true);
+            const conRuta = new Set((asigs || []).map((a: any) => a.turno_id));
+            turno = turnos.find((t: any) => conRuta.has(t.id)) || turnos[0];
+        }
+
+        // Asistencia abierta (entrada marcada sin salida) para este turno
+        const { data: asistencia } = await supabase
+            .from('turnos_asistencia')
+            .select('id')
+            .eq('empleado_id', supervisorId)
+            .eq('turno_id', turno.id)
+            .is('hora_salida', null)
+            .order('hora_entrada', { ascending: false })
+            .limit(1)
+            .maybeSingle();
+
+        return { ...turno, asistencia_id: asistencia?.id || null };
     }
 
     /**
-     * Obtiene la ruta asignada al turno de hoy
-     * NUEVO: MÃ©todo que busca correctamente en rutas_supervision_asignacion
+     * Obtiene la ruta asignada al turno de hoy, con el estado de cada punto
+     * (completado / siguiente / pendiente) segun las revistas realizadas.
      */
     async obtenerRutaAsignadaHoy(supervisorId: number) {
         const supabase = this.supabaseService.getClient();
 
-        // 1. Obtener turno de hoy
+        // 1. Turno de hoy
         const turno = await this.obtenerSupervisionActiva(supervisorId);
 
-        // 2. Buscar asignaciÃ³n de ruta para este turno
+        // 2. Asignacion de ruta para este turno
         const { data: asignacion, error: errorAsign } = await supabase
             .from('rutas_supervision_asignacion')
             .select(`
@@ -2277,12 +2650,10 @@ export class AutoservicioService {
                     *,
                     puntos:rutas_supervision_puntos(
                         *,
-                        orden,
                         puesto:puestos_trabajo(*)
                     )
                 ),
-                vehiculo:vehiculos(*),
-                turno:turnos(*)
+                vehiculo:vehiculos(*)
             `)
             .eq('turno_id', turno.id)
             .eq('activo', true)
@@ -2294,18 +2665,43 @@ export class AutoservicioService {
             throw new NotFoundException('No tienes ruta asignada para tu turno de hoy');
         }
 
-        // 3. Verificar si ya se iniciÃ³ la ejecuciÃ³n
+        // 3. Ejecucion en curso
         const { data: ejecucion } = await supabase
             .from('rutas_supervision_ejecucion')
             .select('*')
             .eq('ruta_asignacion_id', asignacion.id)
-            .in('estado', ['iniciada', 'en_progreso'])
+            .in('estado', ['iniciada', 'en_progreso', 'pausada'])
             .maybeSingle();
 
-        // 4. Ordenar puntos por orden
-        if (asignacion.ruta?.puntos) {
-            asignacion.ruta.puntos = asignacion.ruta.puntos.sort((a, b) => a.orden - b.orden);
+        // 4. Puntos ordenados + estado segun revistas
+        let visitados = new Map<number, any>();
+        if (ejecucion) {
+            const { data: revs } = await supabase
+                .from('minutas_rutas')
+                .select('id, puesto_id, created_at, estado_revista')
+                .eq('ejecucion_id', ejecucion.id);
+            (revs || []).forEach((r: any) => visitados.set(r.puesto_id, r));
         }
+
+        const puntosOrdenados = [...(asignacion.ruta?.puntos || [])].sort((a: any, b: any) => a.orden - b.orden);
+        let siguienteMarcado = false;
+        const puntos = puntosOrdenados.map((p: any) => {
+            const rev = visitados.get(p.puesto_id);
+            const completado = !!rev;
+            let siguiente = false;
+            if (!completado && !siguienteMarcado) { siguiente = true; siguienteMarcado = true; }
+            return {
+                ...p,
+                completado,
+                visitado: completado,
+                siguiente,
+                revista_id: rev?.id || null,
+                estado_revista: rev?.estado_revista || null,
+                hora_revista: rev?.created_at || null
+            };
+        });
+
+        if (asignacion.ruta) asignacion.ruta.puntos = puntos;
 
         return {
             turno,
@@ -2313,10 +2709,14 @@ export class AutoservicioService {
             ruta: asignacion.ruta,
             vehiculo: asignacion.vehiculo,
             ejecucion: ejecucion || null,
+            ejecucion_id: ejecucion?.id || null,
             estado: ejecucion ? (ejecucion.estado || 'en_progreso') : 'no_iniciada',
-            puntos: asignacion.ruta?.puntos || []
+            puntos,
+            puntos_totales: puntos.length,
+            puntos_completados: puntos.filter((p: any) => p.completado).length
         };
     }
+
 
     /**
      * Obtiene estadÃ­sticas del supervisor
@@ -2398,29 +2798,50 @@ export class AutoservicioService {
     }
 
     /**
-     * Obtiene la Ãºltima ubicaciÃ³n registrada del supervisor
+     * Obtiene la ultima ubicacion registrada del supervisor
      */
     async getUltimaUbicacion(supervisorId: number) {
         const supabase = this.supabaseService.getClient();
 
-        // Primero obtener la ejecuciÃ³n activa del supervisor
+        // 1) Tracking en vivo (empleado_ubicaciones)
+        const { data: ub } = await supabase
+            .from('empleado_ubicaciones')
+            .select('latitud, longitud, velocidad, bateria, heading, created_at')
+            .eq('empleado_id', supervisorId)
+            .order('created_at', { ascending: false })
+            .limit(1)
+            .maybeSingle();
+
+        if (ub) {
+            return {
+                latitud: parseFloat(ub.latitud),
+                longitud: parseFloat(ub.longitud),
+                velocidad_kmh: ub.velocidad != null ? Math.round(Number(ub.velocidad) * 3.6 * 10) / 10 : null,
+                bateria: ub.bateria,
+                heading: ub.heading,
+                fecha: ub.created_at,
+                tipo_evento: 'gps'
+            };
+        }
+
+        // 2) Fallback: ultimo evento de la ejecucion activa
         const { data: ejecucion } = await supabase
             .from('rutas_supervision_ejecucion')
             .select('id')
             .eq('supervisor_id', supervisorId)
-            .eq('estado', 'en_progreso')
+            .in('estado', ['iniciada', 'en_progreso', 'pausada'])
             .maybeSingle();
 
         if (!ejecucion) {
-            throw new NotFoundException('No tienes supervisiÃ³n activa');
+            throw new NotFoundException('No tienes supervision activa');
         }
 
-        // Ahora buscar el Ãºltimo evento de esa ejecuciÃ³n
         const { data, error } = await supabase
             .from('rutas_supervision_eventos')
             .select('*')
             .eq('ejecucion_id', ejecucion.id)
-            .order('created_at', { ascending: false })
+            .not('lat', 'is', null)
+            .order('fecha', { ascending: false })
             .limit(1)
             .maybeSingle();
 
@@ -2430,60 +2851,321 @@ export class AutoservicioService {
         return {
             latitud: parseFloat(data.lat),
             longitud: parseFloat(data.lng),
-            fecha: data.created_at,
+            fecha: data.fecha,
             tipo_evento: data.tipo_evento
         };
     }
 
     /**
-     * Obtiene ubicaciones de todos los supervisores activos (Central)
+     * Flota de supervisores en tiempo real (Central): quien esta activo, donde,
+     * a que velocidad, bateria, ruta, vehiculo y progreso.
      */
     async getUbicacionesActivasSupervisores() {
         const supabase = this.supabaseService.getClient();
-        const { data, error } = await supabase
+        const ahora = Date.now();
+        const SIN_SENAL_MS = 10 * 60 * 1000;
+
+        // 1. Supervisores activos
+        const { data: supervisores } = await supabase
+            .from('empleados')
+            .select('id, nombre_completo, foto_perfil_url, telefono, rol')
+            .eq('rol', 'supervisor')
+            .eq('activo', true)
+            .is('deleted_at', null);
+
+        const supIds = (supervisores || []).map((s: any) => s.id);
+        if (!supIds.length) return [];
+
+        // 2. Ejecuciones en curso
+        const { data: ejecuciones } = await supabase
             .from('rutas_supervision_ejecucion')
             .select(`
-                id, supervisor_id,
-                empleados (nombre_completo),
-                rutas_supervision_eventos (
-                    lat, lng, fecha, tipo_evento
+                id, supervisor_id, estado, fecha_inicio,
+                vehiculo:vehiculos(id, placa, tipo, marca, modelo),
+                asignacion:rutas_supervision_asignacion(
+                    ruta:rutas_supervision(id, nombre, puntos:rutas_supervision_puntos(id))
                 )
             `)
-            .eq('estado', 'en_progreso');
+            .in('supervisor_id', supIds)
+            .in('estado', ['iniciada', 'en_progreso', 'pausada']);
 
-        if (error) throw error;
+        const ejecPorSup = new Map<number, any>();
+        (ejecuciones || []).forEach((e: any) => ejecPorSup.set(e.supervisor_id, e));
+        const ejecIds = (ejecuciones || []).map((e: any) => e.id);
 
-        return (data || []).map(ej => {
-            const ultimaUbicacion = Array.isArray(ej.rutas_supervision_eventos) && ej.rutas_supervision_eventos.length > 0
-                ? ej.rutas_supervision_eventos[0]
-                : null;
+        // 3. Progreso (revistas) y revista en curso
+        const revistasPorEjec = new Map<number, number>();
+        const enRevista = new Set<number>();
+        if (ejecIds.length) {
+            const { data: revs } = await supabase.from('minutas_rutas').select('ejecucion_id').in('ejecucion_id', ejecIds);
+            (revs || []).forEach((r: any) => revistasPorEjec.set(r.ejecucion_id, (revistasPorEjec.get(r.ejecucion_id) || 0) + 1));
+
+            const { data: evs } = await supabase
+                .from('rutas_supervision_eventos')
+                .select('ejecucion_id, tipo_evento, fecha')
+                .in('ejecucion_id', ejecIds)
+                .in('tipo_evento', ['llegada', 'salida'])
+                .order('fecha', { ascending: false })
+                .limit(500);
+            const visto = new Set<number>();
+            (evs || []).forEach((ev: any) => {
+                if (visto.has(ev.ejecucion_id)) return;
+                visto.add(ev.ejecucion_id);
+                if (ev.tipo_evento === 'llegada') enRevista.add(ev.ejecucion_id);
+            });
+        }
+
+        // 4. Ultima posicion de cada supervisor (ultimas 24 h)
+        const desde = new Date(ahora - 24 * 3600 * 1000).toISOString();
+        const { data: ubs } = await supabase
+            .from('empleado_ubicaciones')
+            .select('empleado_id, latitud, longitud, velocidad, bateria, heading, precision_metros, created_at')
+            .in('empleado_id', supIds)
+            .gte('created_at', desde)
+            .order('created_at', { ascending: false })
+            .limit(3000);
+
+        const ultima = new Map<number, any>();
+        (ubs || []).forEach((u: any) => { if (!ultima.has(u.empleado_id)) ultima.set(u.empleado_id, u); });
+
+        // 5. Respuesta
+        return (supervisores || []).map((s: any) => {
+            const ub = ultima.get(s.id);
+            const ej = ejecPorSup.get(s.id);
+            const asig: any = ej ? (Array.isArray(ej.asignacion) ? ej.asignacion[0] : ej.asignacion) : null;
+            const ruta: any = asig ? (Array.isArray(asig.ruta) ? asig.ruta[0] : asig.ruta) : null;
+            const veh: any = ej ? (Array.isArray(ej.vehiculo) ? ej.vehiculo[0] : ej.vehiculo) : null;
+            const ts = ub ? new Date(String(ub.created_at).endsWith('Z') ? ub.created_at : ub.created_at + 'Z').getTime() : 0;
+            const velKmh = ub?.velocidad != null ? Math.round(Number(ub.velocidad) * 3.6 * 10) / 10 : 0;
+
+            let estado = 'desconectado';
+            if (ej) {
+                if (ej.estado === 'pausada') estado = 'pausado';
+                else if (enRevista.has(ej.id)) estado = 'en_revista';
+                else if (!ub || ahora - ts > SIN_SENAL_MS) estado = 'sin_senal';
+                else estado = velKmh >= 5 ? 'en_movimiento' : 'detenido';
+            } else if (ub && ahora - ts <= SIN_SENAL_MS) {
+                estado = velKmh >= 5 ? 'en_movimiento' : 'detenido';
+            }
+
+            const total = ruta?.puntos?.length || 0;
+            const visitados = ej ? (revistasPorEjec.get(ej.id) || 0) : 0;
+
             return {
-                supervisor_id: ej.supervisor_id,
-                nombre: (ej.empleados as any)?.nombre_completo,
-                latitud: ultimaUbicacion ? parseFloat(ultimaUbicacion.lat) : null,
-                longitud: ultimaUbicacion ? parseFloat(ultimaUbicacion.lng) : null,
-                fecha: ultimaUbicacion?.fecha
+                id: s.id,
+                supervisor_id: s.id,
+                nombre_completo: s.nombre_completo,
+                nombre: s.nombre_completo,
+                foto: s.foto_perfil_url,
+                telefono: s.telefono,
+                latitud: ub ? parseFloat(ub.latitud) : null,
+                longitud: ub ? parseFloat(ub.longitud) : null,
+                lat: ub ? parseFloat(ub.latitud) : null,
+                lng: ub ? parseFloat(ub.longitud) : null,
+                velocidad_kmh: velKmh,
+                bateria: ub?.bateria ?? null,
+                heading: ub?.heading ?? null,
+                precision_metros: ub?.precision_metros ?? null,
+                fecha: ub?.created_at || null,
+                ultima_senal: ub?.created_at || null,
+                online: !!ub && ahora - ts <= SIN_SENAL_MS,
+                estado,
+                ejecucion_id: ej?.id || null,
+                ejecucion_estado: ej?.estado || null,
+                ruta_id: ruta?.id || null,
+                ruta_nombre: ruta?.nombre || null,
+                puntos_totales: total,
+                puntos_visitados: visitados,
+                progreso_pct: total ? Math.min(100, Math.round((visitados / total) * 100)) : 0,
+                vehiculo: veh ? { id: veh.id, placa: veh.placa, tipo: veh.tipo, marca: veh.marca, modelo: veh.modelo } : null
             };
         });
     }
 
+    // ------------------------------------------------------------------
+    // HELPERS DE REVISTAS (geocerca, orden de ruta, firmas, archivos)
+    // ------------------------------------------------------------------
+
     /**
-     * Inicia una visita a un puesto (Marca llegada)
+     * Evalua una llegada a un puesto: distancia a la geocerca, radio permitido
+     * y si respeta el orden de la ruta asignada.
+     */
+    private async evaluarLlegada(ejecucionId: number, puestoId: number, lat?: number, lng?: number) {
+        const supabase = this.supabaseService.getClient();
+
+        const { data: ejecucion } = await supabase
+            .from('rutas_supervision_ejecucion')
+            .select('ruta_asignacion_id')
+            .eq('id', ejecucionId)
+            .maybeSingle();
+
+        let puntos: any[] = [];
+        if (ejecucion?.ruta_asignacion_id) {
+            const { data: asig } = await supabase
+                .from('rutas_supervision_asignacion')
+                .select('ruta_id')
+                .eq('id', ejecucion.ruta_asignacion_id)
+                .maybeSingle();
+            if (asig?.ruta_id) {
+                const { data: pts } = await supabase
+                    .from('rutas_supervision_puntos')
+                    .select('id, puesto_id, orden, radio_metros, obligatorio, puesto:puestos_trabajo(id, nombre, latitud, longitud)')
+                    .eq('ruta_id', asig.ruta_id)
+                    .order('orden', { ascending: true });
+                puntos = pts || [];
+            }
+        }
+
+        const { data: revs } = await supabase
+            .from('minutas_rutas')
+            .select('puesto_id')
+            .eq('ejecucion_id', ejecucionId);
+        const visitados = new Set<number>((revs || []).map((r: any) => r.puesto_id));
+
+        const punto: any = puntos.find((p: any) => p.puesto_id === puestoId) || null;
+        const esperado: any = puntos.find((p: any) => !visitados.has(p.puesto_id)) || null;
+
+        let puesto: any = punto ? (Array.isArray(punto.puesto) ? punto.puesto[0] : punto.puesto) : null;
+        if (!puesto) {
+            const { data: p } = await supabase
+                .from('puestos_trabajo')
+                .select('id, nombre, latitud, longitud')
+                .eq('id', puestoId)
+                .maybeSingle();
+            puesto = p;
+        }
+
+        const radio = punto?.radio_metros || 100;
+        let distancia: number | null = null;
+        if (puesto?.latitud && puesto?.longitud && lat != null && lng != null && !(lat === 0 && lng === 0)) {
+            distancia = calcularDistancia(lat, lng, parseFloat(puesto.latitud), parseFloat(puesto.longitud));
+        }
+
+        const dentroGeocerca = distancia === null ? false : distancia <= radio;
+        const ordenEjecutado = punto?.orden ?? null;
+        const ordenEsperado = esperado?.orden ?? null;
+        const fueraDeOrden = ordenEjecutado !== null && ordenEsperado !== null && ordenEjecutado !== ordenEsperado
+            && !visitados.has(puestoId);
+
+        return {
+            puesto_nombre: puesto?.nombre || null,
+            distancia_metros: distancia !== null ? Math.round(distancia * 10) / 10 : null,
+            radio_permitido: radio,
+            dentro_geocerca: dentroGeocerca,
+            orden_ejecutado: ordenEjecutado,
+            orden_esperado: ordenEsperado,
+            fuera_de_orden: fueraDeOrden,
+            ya_visitado: visitados.has(puestoId),
+            esperado_puesto_id: esperado?.puesto_id ?? null,
+            esperado_puesto_nombre: esperado ? (Array.isArray(esperado.puesto) ? esperado.puesto[0]?.nombre : esperado.puesto?.nombre) : null
+        };
+    }
+
+    /** Guarda una firma base64 (PNG) en el storage y devuelve su URL publica */
+    private async guardarFirma(base64: string | undefined, supervisorId: number, prefijo: string): Promise<string | null> {
+        if (!base64) return null;
+        try {
+            const limpio = base64.replace(/^data:image\/\w+;base64,/, '');
+            const buffer = Buffer.from(limpio, 'base64');
+            const fecha = new Date().toISOString().split('T')[0];
+            const path = `supervision/firmas/${supervisorId}_${fecha}/${prefijo}_${Date.now()}.png`;
+            const admin = this.supabaseService.getSupabaseAdminClient();
+            const { error } = await admin.storage.from('minutas').upload(path, buffer, { contentType: 'image/png', upsert: true });
+            if (error) throw error;
+            return admin.storage.from('minutas').getPublicUrl(path).data.publicUrl;
+        } catch (e) {
+            this.logger.warn(`No se pudo guardar firma (${prefijo}): ${e.message}`);
+            return null;
+        }
+    }
+
+    /**
+     * Sube un archivo (foto, audio, video, documento) de una revista.
+     * Devuelve los metadatos para luego referenciarlos en crearMinutaRuta().
+     */
+    async subirArchivoRevista(file: any, supervisorId: number, tipoSolicitado?: string) {
+        if (!file || !file.buffer) throw new BadRequestException('Archivo no recibido (campo "file")');
+
+        const mime: string = file.mimetype || 'application/octet-stream';
+        let tipo = (tipoSolicitado || '').toLowerCase();
+        if (!['foto', 'audio', 'video', 'documento', 'firma', 'anexo'].includes(tipo)) {
+            if (mime.startsWith('image/')) tipo = 'foto';
+            else if (mime.startsWith('audio/')) tipo = 'audio';
+            else if (mime.startsWith('video/')) tipo = 'video';
+            else tipo = 'documento';
+        }
+
+        const fecha = new Date().toISOString().split('T')[0];
+        const original = String(file.originalname || 'archivo').replace(/[^a-zA-Z0-9._-]/g, '_');
+        const path = `supervision/revistas/${supervisorId}_${fecha}/${Date.now()}_${original}`;
+
+        const admin = this.supabaseService.getSupabaseAdminClient();
+        const { error } = await admin.storage.from('minutas').upload(path, file.buffer, { contentType: mime, upsert: true });
+        if (error) throw new BadRequestException(`No se pudo guardar el archivo: ${error.message}`);
+
+        const url = admin.storage.from('minutas').getPublicUrl(path).data.publicUrl;
+        return {
+            url,
+            tipo,
+            nombre_archivo: file.originalname || original,
+            mime_type: mime,
+            tamano_bytes: file.size || file.buffer.length
+        };
+    }
+
+    /**
+     * Inicia una visita a un puesto (Marca llegada). Valida geocerca y orden de ruta
+     * en modo FLEXIBLE: permite la llegada pero marca la alerta y exige motivo.
      */
     async iniciarVisitaPuesto(dto: IniciarVisitaDto, supervisorId: number) {
         const supabase = this.supabaseService.getClient();
-        const { error } = await supabase
+
+        const { data: ejecucion } = await supabase
+            .from('rutas_supervision_ejecucion')
+            .select('id, estado')
+            .eq('id', dto.ejecucion_id)
+            .eq('supervisor_id', supervisorId)
+            .maybeSingle();
+        if (!ejecucion) throw new NotFoundException('Ejecucion de ruta no encontrada');
+
+        const ctx = await this.evaluarLlegada(dto.ejecucion_id, dto.puesto_id, dto.latitud, dto.longitud);
+
+        const { data: evento, error } = await supabase
             .from('rutas_supervision_eventos')
             .insert({
                 ejecucion_id: dto.ejecucion_id,
                 empleado_id: supervisorId,
+                puesto_id: dto.puesto_id,
                 lat: dto.latitud,
                 lng: dto.longitud,
+                precision_metros: dto.precision_metros ?? null,
                 tipo_evento: 'llegada',
-                observacion: `Llegada a puesto ID ${dto.puesto_id}`
-            });
+                observacion: `Llegada a puesto ID ${dto.puesto_id}` + (dto.motivo ? ` | Motivo: ${dto.motivo}` : ''),
+                metadata: ctx
+            })
+            .select('id, fecha')
+            .single();
         if (error) throw error;
-        return { mensaje: 'Llegada registrada' };
+
+        this.events.emit('supervision.visita_iniciada', {
+            supervisor_id: supervisorId,
+            ejecucion_id: dto.ejecucion_id,
+            puesto_id: dto.puesto_id,
+            ...ctx
+        });
+
+        const requiereMotivo = !ctx.dentro_geocerca || ctx.fuera_de_orden;
+        return {
+            mensaje: 'Llegada registrada',
+            visita_id: evento.id,
+            hora_llegada: evento.fecha,
+            ...ctx,
+            requiere_motivo: requiereMotivo,
+            advertencias: [
+                ...(!ctx.dentro_geocerca ? [`Estas fuera de la geocerca (${ctx.distancia_metros ?? '?'} m, maximo ${ctx.radio_permitido} m). Debes registrar el motivo.`] : []),
+                ...(ctx.fuera_de_orden ? [`Fuera de orden: segun la ruta debias visitar primero "${ctx.esperado_puesto_nombre}".`] : [])
+            ]
+        };
     }
 
     /**
@@ -2491,18 +3173,34 @@ export class AutoservicioService {
      */
     async finalizarVisitaPuesto(dto: FinalizarVisitaDto, supervisorId: number) {
         const supabase = this.supabaseService.getClient();
-        const { error } = await supabase
+        let ejecucionId = dto.ejecucion_id;
+        let puestoId = dto.puesto_id;
+
+        if (dto.visita_id && (!ejecucionId || !puestoId)) {
+            const { data: llegada } = await supabase
+                .from('rutas_supervision_eventos')
+                .select('ejecucion_id, puesto_id')
+                .eq('id', dto.visita_id)
+                .maybeSingle();
+            ejecucionId = ejecucionId || llegada?.ejecucion_id;
+            puestoId = puestoId || llegada?.puesto_id;
+        }
+
+        const { data, error } = await supabase
             .from('rutas_supervision_eventos')
             .insert({
-                ejecucion_id: dto.ejecucion_id,
+                ejecucion_id: ejecucionId,
                 empleado_id: supervisorId,
-                lat: dto.latitud || 0,
-                lng: dto.longitud || 0,
+                puesto_id: puestoId,
+                lat: dto.latitud ?? null,
+                lng: dto.longitud ?? null,
                 tipo_evento: 'salida',
-                observacion: `Salida de puesto ID ${dto.puesto_id}`
-            });
+                observacion: `Salida de puesto ID ${puestoId}`
+            })
+            .select('id')
+            .single();
         if (error) throw error;
-        return { mensaje: 'Salida registrada' };
+        return { mensaje: 'Salida registrada', evento_id: data.id };
     }
 
     /**
@@ -2512,19 +3210,19 @@ export class AutoservicioService {
         const supabase = this.supabaseService.getClient();
         const { data: ejecucion } = await supabase
             .from('rutas_supervision_ejecucion')
-            .select('asignacion_id')
+            .select('ruta_asignacion_id')
             .eq('id', ejecucionId)
             .single();
 
         const { data: asignacion } = await supabase
             .from('rutas_supervision_asignacion')
             .select('ruta_id')
-            .eq('id', ejecucion?.asignacion_id)
+            .eq('id', ejecucion?.ruta_asignacion_id)
             .single();
 
         const { data: todosPuntos } = await supabase
             .from('rutas_supervision_puntos')
-            .select('*, puestos_trabajo (id, nombre)')
+            .select('*, puestos_trabajo (id, nombre, latitud, longitud)')
             .eq('ruta_id', asignacion?.ruta_id)
             .order('orden');
 
@@ -2538,7 +3236,7 @@ export class AutoservicioService {
     }
 
     /**
-     * Registra un checkeo operativo
+     * Registra un checkeo operativo simple (sin checklist granular)
      */
     async registrarCheckeo(dto: RegistrarCheckeoDto, supervisorId: number) {
         const supabase = this.supabaseService.getClient();
@@ -2546,6 +3244,7 @@ export class AutoservicioService {
             .from('minutas_rutas')
             .insert({
                 ejecucion_id: dto.ejecucion_id,
+                supervisor_id: supervisorId,
                 puesto_id: dto.puesto_id,
                 tipo_chequeo_id: dto.tipo_chequeo_id,
                 detalle_operativo: dto.resultado,
@@ -2557,6 +3256,7 @@ export class AutoservicioService {
         if (error) throw error;
         return data;
     }
+
 
     /**
      * Obtiene minutas pendientes
@@ -2594,18 +3294,31 @@ export class AutoservicioService {
 
 
     /**
-     * Registra Heartbeat del supervisor (Estado del dispositivo)
+     * Registra Heartbeat del supervisor (estado del dispositivo + posicion)
      */
     async registrarHeartbeat(dto: HeartbeatDto, supervisorId: number) {
         const supabase = this.supabaseService.getClient();
+
+        const { data: activa } = await supabase
+            .from('rutas_supervision_ejecucion')
+            .select('id')
+            .eq('supervisor_id', supervisorId)
+            .in('estado', ['iniciada', 'en_progreso', 'pausada'])
+            .maybeSingle();
+
         const { error } = await supabase
-            .from('rutas_supervision_eventos')
+            .from('empleado_ubicaciones')
             .insert({
                 empleado_id: supervisorId,
-                tipo_evento: 'gps',
-                lat: dto.latitud,
-                lng: dto.longitud,
-                observacion: `Heartbeat [Bat: ${dto.bateria}%, Red: ${dto.red}]`
+                ejecucion_id: activa?.id || null,
+                latitud: dto.latitud,
+                longitud: dto.longitud,
+                velocidad: 0,
+                bateria: dto.bateria,
+                red: dto.red,
+                en_movimiento: dto.en_movimiento ?? null,
+                origen: 'app',
+                evento: 'heartbeat'
             });
 
         if (error) throw error;
@@ -2624,7 +3337,9 @@ export class AutoservicioService {
             errores: [] as string[]
         };
 
-        for (const g of dto.gps || []) {
+        // Los puntos GPS se envian ordenados por timestamp
+        const gpsOrdenado = [...(dto.gps || [])].sort((a: any, b: any) => (a.timestamp || 0) - (b.timestamp || 0));
+        for (const g of gpsOrdenado) {
             try { await this.registrarUbicacion(g, supervisorId); resultadosTotal.gps++; } catch (e) { resultadosTotal.errores.push(`GPS: ${e.message}`); }
         }
         for (const v of dto.visitas || []) {
@@ -2641,7 +3356,7 @@ export class AutoservicioService {
     }
 
     /**
-     * Pausa una ruta en ejecuciÃ³n
+     * Pausa una ruta en ejecucion
      */
     async pausarRuta(dto: PausarReanudarRutaDto, supervisorId: number) {
         const supabase = this.supabaseService.getClient();
@@ -2655,12 +3370,14 @@ export class AutoservicioService {
 
         await supabase.from('rutas_supervision_eventos').insert({
             ejecucion_id: dto.ejecucion_id,
-            tipo_evento: 'gps',
+            empleado_id: supervisorId,
+            tipo_evento: 'pausa',
             lat: dto.latitud,
             lng: dto.longitud,
             observacion: `Ruta PAUSADA: ${dto.motivo || 'Sin motivo'}`
         });
 
+        this.events.emit('supervision.ruta_estado', { supervisor_id: supervisorId, ejecucion_id: dto.ejecucion_id, estado: 'pausada', motivo: dto.motivo });
         return { mensaje: 'Ruta pausada' };
     }
 
@@ -2679,29 +3396,44 @@ export class AutoservicioService {
 
         await supabase.from('rutas_supervision_eventos').insert({
             ejecucion_id: dto.ejecucion_id,
-            tipo_evento: 'gps',
+            empleado_id: supervisorId,
+            tipo_evento: 'reanudacion',
             lat: dto.latitud,
             lng: dto.longitud,
             observacion: 'Ruta REANUDADA'
         });
 
+        this.events.emit('supervision.ruta_estado', { supervisor_id: supervisorId, ejecucion_id: dto.ejecucion_id, estado: 'en_progreso' });
         return { mensaje: 'Ruta reanudada' };
     }
 
     /**
-     * Reporta novedad crÃ­tica inmediata
+     * Reporta novedad critica inmediata (incluye boton de panico)
      */
     async reportarNovedadInmediata(dto: ReportarNovedadDto, supervisorId: number) {
         const supabase = this.supabaseService.getClient();
+
+        let ejecucionId: number | null = dto.ejecucion_id || null;
+        if (!ejecucionId) {
+            const { data: activa } = await supabase
+                .from('rutas_supervision_ejecucion')
+                .select('id')
+                .eq('supervisor_id', supervisorId)
+                .in('estado', ['iniciada', 'en_progreso', 'pausada'])
+                .maybeSingle();
+            ejecucionId = activa?.id || null;
+        }
+
+        const esPanico = /p[a\u00e1]nico|emergencia/i.test(dto.tipo_novedad || '');
         const { data, error } = await supabase
             .from('rutas_supervision_eventos')
             .insert({
-                ejecucion_id: dto.ejecucion_id,
+                ejecucion_id: ejecucionId,
                 empleado_id: supervisorId,
-                tipo_evento: 'gps',
+                tipo_evento: esPanico ? 'panico' : 'incidencia',
                 lat: dto.latitud,
                 lng: dto.longitud,
-                observacion: `ðŸš¨ NOVEDAD CRÃTICA: [${dto.tipo_novedad}] ${dto.descripcion}`,
+                observacion: `NOVEDAD CRITICA: [${dto.tipo_novedad}] ${dto.descripcion}`
             })
             .select()
             .single();
@@ -2711,14 +3443,29 @@ export class AutoservicioService {
         if (dto.fotos && dto.fotos.length > 0) {
             const evs = dto.fotos.map(url => ({
                 minuta_id: null,
+                evento_id: data.id,
                 url,
-                tipo: 'foto'
+                tipo: 'foto',
+                latitud: dto.latitud,
+                longitud: dto.longitud
             }));
             await supabase.from('minutas_rutas_evidencias').insert(evs);
         }
 
+        this.events.emit('supervision.novedad', {
+            evento_id: data.id,
+            supervisor_id: supervisorId,
+            ejecucion_id: ejecucionId,
+            tipo_novedad: dto.tipo_novedad,
+            descripcion: dto.descripcion,
+            panico: esPanico,
+            lat: dto.latitud,
+            lng: dto.longitud
+        });
+
         return data;
     }
+
 
     /**
      * Valida geocerca antes de iniciar visita
@@ -2760,89 +3507,147 @@ export class AutoservicioService {
     }
 
     /**
-     * Obtiene horarios y rutas asignadas
+     * Obtiene horarios y rutas asignadas (calendario del supervisor)
      */
     async getMisHorariosYRutas(supervisorId: number) {
         const supabase = this.supabaseService.getClient();
+        const desde = new Date(Date.now() - 5 * 3600 * 1000 - 14 * 86400000).toISOString().split('T')[0];
+        const hasta = new Date(Date.now() - 5 * 3600 * 1000 + 30 * 86400000).toISOString().split('T')[0];
+
         const { data, error } = await supabase
             .from('rutas_supervision_asignacion')
             .select(`
                 id,
                 created_at,
                 activo,
-                ruta:ruta_id (nombre),
-                turno:turno_id (
-                    fecha,
-                    hora_inicio,
-                    hora_fin,
-                    tipo_turno
+                ruta_id,
+                turno_id,
+                vehiculo:vehiculos(id, placa, tipo),
+                ruta:ruta_id (
+                    id, nombre, descripcion,
+                    puntos:rutas_supervision_puntos(
+                        id, orden, puesto_id, radio_metros,
+                        puesto:puestos_trabajo(id, nombre, latitud, longitud, direccion)
+                    )
+                ),
+                turno:turno_id!inner (
+                    id, fecha, hora_inicio, hora_fin, tipo_turno, estado_turno
                 )
             `)
             .eq('supervisor_id', supervisorId)
-            .order('created_at', { ascending: false });
+            .eq('activo', true)
+            .gte('turno.fecha', desde)
+            .lte('turno.fecha', hasta);
 
         if (error) throw error;
 
-        return (data || []).map(a => {
-            const turno: any = a.turno;
-            const ruta: any = a.ruta;
+        const ids = (data || []).map((a: any) => a.id);
+        const ejecPorAsig = new Map<number, any>();
+        if (ids.length) {
+            const { data: ejecs } = await supabase
+                .from('rutas_supervision_ejecucion')
+                .select('id, ruta_asignacion_id, estado, fecha_inicio, fecha_fin')
+                .in('ruta_asignacion_id', ids)
+                .order('fecha_inicio', { ascending: false });
+            (ejecs || []).forEach((e: any) => { if (!ejecPorAsig.has(e.ruta_asignacion_id)) ejecPorAsig.set(e.ruta_asignacion_id, e); });
+        }
+
+        const hoy = this.hoyColombia();
+        return (data || [])
+            .map((a: any) => {
+                const turno: any = Array.isArray(a.turno) ? a.turno[0] : a.turno;
+                const ruta: any = Array.isArray(a.ruta) ? a.ruta[0] : a.ruta;
+                const veh: any = Array.isArray(a.vehiculo) ? a.vehiculo[0] : a.vehiculo;
+                if (ruta?.puntos) ruta.puntos.sort((x: any, y: any) => x.orden - y.orden);
+                const ej = ejecPorAsig.get(a.id);
+                return {
+                    id: a.id,
+                    asignacion_id: a.id,
+                    turno_id: a.turno_id,
+                    fecha: turno?.fecha,
+                    hora_inicio: turno?.hora_inicio,
+                    hora_fin: turno?.hora_fin,
+                    tipo_turno: turno?.tipo_turno,
+                    estado_turno: turno?.estado_turno,
+                    ruta_nombre: ruta?.nombre,
+                    nombre_ruta: ruta?.nombre,
+                    es_hoy: turno?.fecha === hoy,
+                    vehiculo: veh || null,
+                    ruta: ruta || null,
+                    ejecucion: ej || null,
+                    estado: ej ? ej.estado : 'ACTIVA'
+                };
+            })
+            .sort((x: any, y: any) => String(x.fecha).localeCompare(String(y.fecha)));
+    }
+
+
+    /**
+     * Revistas (minutas de ruta) de una ejecucion, o del supervisor en los ultimos 30 dias
+     */
+    async getMinutasRutaAsignada(ejecucionId?: number, supervisorId?: number) {
+        const supabase = this.supabaseService.getClient();
+
+        let q = supabase
+            .from('minutas_rutas')
+            .select(`
+                id, ejecucion_id, supervisor_id, puesto_id, created_at, detalle_operativo, novedades,
+                estado_revista, calificacion_porcentaje, dentro_geocerca, fuera_de_orden,
+                puesto:puestos_trabajo(id, nombre),
+                supervisor:empleados!supervisor_id(id, nombre_completo),
+                evidencias:minutas_rutas_evidencias(id, tipo, url)
+            `)
+            .order('created_at', { ascending: false })
+            .limit(100);
+
+        if (ejecucionId) {
+            q = q.eq('ejecucion_id', ejecucionId);
+        } else if (supervisorId) {
+            const desde = new Date(Date.now() - 30 * 86400000).toISOString();
+            q = q.eq('supervisor_id', supervisorId).gte('created_at', desde);
+        } else {
+            return [];
+        }
+
+        const { data, error } = await q;
+        if (error) throw error;
+
+        const estadoLabel: Record<string, string> = { normal: 'Normal', con_novedad: 'Novedad', critico: 'Cr\u00edtico' };
+        return (data || []).map((m: any) => {
+            const puesto: any = Array.isArray(m.puesto) ? m.puesto[0] : m.puesto;
+            const sup: any = Array.isArray(m.supervisor) ? m.supervisor[0] : m.supervisor;
+            const evs: any[] = m.evidencias || [];
             return {
-                fecha: turno?.fecha,
-                hora_inicio: turno?.hora_inicio,
-                hora_fin: turno?.hora_fin,
-                tipo_turno: turno?.tipo_turno,
-                ruta_nombre: ruta?.nombre,
-                estado: a.activo ? 'ACTIVA' : 'INACTIVA'
+                id: m.id,
+                ejecucion_id: m.ejecucion_id,
+                puesto_id: m.puesto_id,
+                nombre_puesto: puesto?.nombre || 'Puesto',
+                fecha_hora: m.created_at,
+                observaciones: [m.detalle_operativo, m.novedades].filter(Boolean).join(' | '),
+                estado_servicio: estadoLabel[m.estado_revista] || 'Normal',
+                estado_revista: m.estado_revista,
+                calificacion_porcentaje: m.calificacion_porcentaje,
+                dentro_geocerca: m.dentro_geocerca,
+                fuera_de_orden: m.fuera_de_orden,
+                quien_registro: sup?.nombre_completo || 'Supervisor',
+                fotos: evs.filter(e => e.tipo === 'foto').map(e => e.url),
+                total_fotos: evs.filter(e => e.tipo === 'foto').length,
+                total_anexos: evs.filter(e => e.tipo !== 'foto' && e.tipo !== 'firma').length
             };
         });
     }
 
-    /**
-     * Obtiene todas las minutas de los puestos de una ruta
-     */
-    async getMinutasRutaAsignada(ejecucionId: number) {
-        const supabase = this.supabaseService.getClient();
-        const { data: ejecucion } = await supabase
-            .from('rutas_supervision_ejecucion')
-            .select('ruta_asignacion_id')
-            .eq('id', ejecucionId)
-            .single();
-
-        const { data: asignacion } = await supabase
-            .from('rutas_supervision_asignacion')
-            .select('ruta_id')
-            .eq('id', ejecucion?.ruta_asignacion_id)
-            .single();
-
-        const { data: puntos } = await supabase
-            .from('rutas_supervision_puntos')
-            .select('puesto_id')
-            .eq('ruta_id', asignacion?.ruta_id);
-
-        const puestoIds = (puntos || []).map(p => p.puesto_id);
-
-        const { data: minutas } = await supabase
-            .from('minutas')
-            .select(`
-                *,
-                puesto:puesto_id (nombre)
-            `)
-            .in('puesto_id', puestoIds)
-            .order('created_at', { ascending: false })
-            .limit(50);
-
-        return minutas;
-    }
 
     /**
-     * Registra informaciÃ³n del dispositivo
+     * Registra informacion del dispositivo movil
      */
     async registrarDispositivo(dto: DispositivoInfoDto, supervisorId: number) {
         const supabase = this.supabaseService.getClient();
         await supabase.from('rutas_supervision_eventos').insert({
             empleado_id: supervisorId,
-            tipo_evento: 'gps',
-            lat: 0, lng: 0,
+            tipo_evento: 'heartbeat',
+            lat: null,
+            lng: null,
             observacion: `DISPOSITIVO: ${dto.marca} ${dto.modelo} [${dto.sistema_operativo}] App v${dto.version_app}`
         });
 
@@ -2850,29 +3655,16 @@ export class AutoservicioService {
     }
 
     /**
-     * Obtiene informaciÃ³n del dispositivo logueado
+     * Obtiene informacion del dispositivo logueado
      */
     async getDispositivoInfo(supervisorId: number) {
         const supabase = this.supabaseService.getClient();
-
-        // Obtener la ejecuciÃ³n activa del supervisor
-        const { data: ejecucion } = await supabase
-            .from('rutas_supervision_ejecucion')
-            .select('id')
-            .eq('supervisor_id', supervisorId)
-            .eq('estado', 'en_progreso')
-            .maybeSingle();
-
-        if (!ejecucion) {
-            return { registrado: false, detalle: 'No hay supervisiÃ³n activa' };
-        }
-
         const { data } = await supabase
             .from('rutas_supervision_eventos')
             .select('*')
-            .eq('ejecucion_id', ejecucion.id)
-            .ilike('observacion', '%DISPOSITIVO:%')
-            .order('created_at', { ascending: false })
+            .eq('empleado_id', supervisorId)
+            .ilike('observacion', 'DISPOSITIVO:%')
+            .order('fecha', { ascending: false })
             .limit(1)
             .maybeSingle();
 
@@ -2880,23 +3672,27 @@ export class AutoservicioService {
     }
 
     /**
-     * Resuelve una novedad crÃ­tica desde Central
+     * Resuelve una novedad critica desde Central (conserva el texto original)
      */
     async resolverNovedad(dto: ResolverNovedadDto, adminId: number) {
         const supabase = this.supabaseService.getClient();
         const { data, error } = await supabase
             .from('rutas_supervision_eventos')
             .update({
-                observacion: `âœ… RESUELTO: ${dto.resolucion} (por admin ID ${adminId})`,
-                fecha: new Date()
+                resuelto: true,
+                resolucion: dto.resolucion,
+                resuelto_por: adminId,
+                resuelto_at: new Date().toISOString()
             })
             .eq('id', dto.evento_id)
             .select()
             .single();
 
         if (error) throw error;
+        this.events.emit('supervision.novedad_resuelta', { evento_id: dto.evento_id, resolucion: dto.resolucion });
         return data;
     }
+
 
     /**
      * Obtiene el vehÃ­culo asignado al supervisor

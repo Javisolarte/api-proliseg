@@ -17,8 +17,8 @@ export class VisitasService {
         const { data, error } = await supabase.from('rutas_supervision_eventos').insert({
             ejecucion_id: dto.ejecucion_id,
             tipo_evento: 'llegada',
-            latitud: dto.latitud,
-            longitud: dto.longitud,
+            lat: dto.latitud,
+            lng: dto.longitud,
             observacion: `Visita a puesto ${dto.puesto_id}. ${dto.observacion || ''}`
         }).select().single();
 

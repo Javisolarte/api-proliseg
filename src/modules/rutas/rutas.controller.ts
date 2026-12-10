@@ -319,6 +319,26 @@ export class RutasAsignacionController {
 export class RutasEjecucionController {
     constructor(private readonly rutasService: RutasService) { }
 
+    @Get()
+    @ApiOperation({ summary: "Listar historial completo de ejecuciones de rutas de supervisión" })
+    @ApiQuery({ name: "supervisor_id", required: false, type: Number })
+    @ApiQuery({ name: "fecha_desde", required: false })
+    @ApiQuery({ name: "fecha_hasta", required: false })
+    @ApiQuery({ name: "estado", required: false })
+    findAll(
+        @Query("supervisor_id") supervisorId?: number,
+        @Query("fecha_desde") fechaDesde?: string,
+        @Query("fecha_hasta") fechaHasta?: string,
+        @Query("estado") estado?: string
+    ) {
+        return this.rutasService.findAllEjecuciones({
+            supervisor_id: supervisorId ? +supervisorId : undefined,
+            fecha_desde: fechaDesde,
+            fecha_hasta: fechaHasta,
+            estado
+        });
+    }
+
     @Post("iniciar")
     @ApiOperation({ summary: "Iniciar ejecución de ruta" })
     iniciar(@Body() dto: CreateRutaEjecucionDto) {

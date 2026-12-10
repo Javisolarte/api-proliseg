@@ -174,10 +174,35 @@ export class IniciarSupervisionResponseDto {
 // ==========================================
 
 export class RegistrarUbicacionDto {
-    @ApiProperty({ example: 100, description: 'ID de la ejecución' })
-    @IsNotEmpty()
+    @ApiPropertyOptional({ example: 100, description: 'ID de la ejecucion (opcional si el supervisor solo esta en turno)' })
+    @IsOptional()
     @IsNumber()
-    ejecucion_id: number;
+    ejecucion_id?: number;
+
+    @ApiPropertyOptional({ example: 45.5, description: 'Velocidad en km/h' })
+    @IsOptional()
+    @IsNumber()
+    velocidad_kmh?: number;
+
+    @ApiPropertyOptional({ example: 78, description: 'Bateria 0-100' })
+    @IsOptional()
+    @IsNumber()
+    bateria?: number;
+
+    @ApiPropertyOptional({ example: 180, description: 'Rumbo en grados 0-360' })
+    @IsOptional()
+    @IsNumber()
+    heading?: number;
+
+    @ApiPropertyOptional({ example: '4G' })
+    @IsOptional()
+    @IsString()
+    red?: string;
+
+    @ApiPropertyOptional({ example: 1706240000000, description: 'Timestamp cliente en ms (para colas offline)' })
+    @IsOptional()
+    @IsNumber()
+    timestamp?: number;
 
     @ApiProperty({ example: 1.2136, description: 'Latitud' })
     @IsNotEmpty()
@@ -321,13 +346,76 @@ export class CrearMinutaRutaDto {
 
     @ApiPropertyOptional({
         type: [RespuestaCheckItemDto],
-        description: 'Resultados del checklist granular (ítems Sí/No/NA)'
+        description: 'Resultados del checklist granular (items Cumple/No cumple/NA)'
     })
     @IsOptional()
     @IsArray()
     @ValidateNested({ each: true })
     @Type(() => RespuestaCheckItemDto)
     check_items?: RespuestaCheckItemDto[];
+
+    @ApiPropertyOptional({ description: 'ID del evento de llegada (visita_id)' })
+    @IsOptional()
+    @IsNumber()
+    visita_id?: number;
+
+    @ApiPropertyOptional({ description: 'Hora de llegada ISO' })
+    @IsOptional()
+    @IsString()
+    hora_llegada?: string;
+
+    @ApiPropertyOptional({ description: 'Precision GPS en metros' })
+    @IsOptional()
+    @IsNumber()
+    precision_metros?: number;
+
+    @ApiPropertyOptional({ description: 'Vigilante inspeccionado (empleados.id)' })
+    @IsOptional()
+    @IsNumber()
+    vigilante_inspeccionado_id?: number;
+
+    @ApiPropertyOptional({ description: 'Nombre del vigilante inspeccionado' })
+    @IsOptional()
+    @IsString()
+    vigilante_nombre?: string;
+
+    @ApiPropertyOptional({ example: 'normal', description: 'normal | con_novedad | critico' })
+    @IsOptional()
+    @IsString()
+    estado_revista?: string;
+
+    @ApiPropertyOptional({ description: 'Motivo si estuvo fuera de geocerca' })
+    @IsOptional()
+    @IsString()
+    motivo_fuera_geocerca?: string;
+
+    @ApiPropertyOptional({ description: 'Motivo si se salto el orden de la ruta' })
+    @IsOptional()
+    @IsString()
+    motivo_fuera_orden?: string;
+
+    @ApiPropertyOptional({ description: 'Firma del supervisor en base64 (PNG)' })
+    @IsOptional()
+    @IsString()
+    firma_supervisor_base64?: string;
+
+    @ApiPropertyOptional({ description: 'Firma del vigilante en base64 (PNG)' })
+    @IsOptional()
+    @IsString()
+    firma_vigilante_base64?: string;
+
+    @ApiPropertyOptional({ description: 'Visible para el cliente del puesto' })
+    @IsOptional()
+    @IsBoolean()
+    visible_para_cliente?: boolean;
+
+    @ApiPropertyOptional({
+        description: 'Evidencias ya subidas via /supervisor/evidencias/upload',
+        example: [{ url: 'https://...', tipo: 'foto', nombre_archivo: 'a.jpg', mime_type: 'image/jpeg', descripcion: '' }]
+    })
+    @IsOptional()
+    @IsArray()
+    evidencias?: Array<{ url: string; tipo?: string; nombre_archivo?: string; mime_type?: string; tamano_bytes?: number; descripcion?: string }>;
 }
 
 export class CrearMinutaRutaResponseDto {
@@ -550,9 +638,23 @@ export class IniciarVisitaDto {
     @IsNotEmpty()
     @IsNumber()
     longitud: number;
+
+    @ApiPropertyOptional({ example: 12, description: 'Precision GPS en metros' })
+    @IsOptional()
+    @IsNumber()
+    precision_metros?: number;
+
+    @ApiPropertyOptional({ description: 'Motivo si llega fuera de orden o fuera de geocerca' })
+    @IsOptional()
+    @IsString()
+    motivo?: string;
 }
 
 export class FinalizarVisitaDto {
+    @ApiPropertyOptional({ example: 55, description: 'ID del evento de llegada (visita_id)' })
+    @IsOptional()
+    @IsNumber()
+    visita_id?: number;
     @ApiProperty({ example: 100, description: 'ID de la ejecución' })
     @IsNotEmpty()
     @IsNumber()

@@ -76,11 +76,14 @@ export class RutasService {
                 *,
                 puntos:rutas_supervision_puntos(
                     *,
-                    puesto:puestos_trabajo(id, nombre)
+                    puesto:puestos_trabajo(id, nombre, latitud, longitud, ciudad)
                 )
             `)
             .order('created_at', { ascending: false });
         if (error) throw error;
+        (data || []).forEach((r: any) => {
+            if (r.puntos) r.puntos.sort((a: any, b: any) => (a.orden || 0) - (b.orden || 0));
+        });
         return data;
     }
 
@@ -198,16 +201,93 @@ export class RutasService {
 
         if (error) throw error;
 
-        // Log event 'inicio'
-        await this.registrarEvento({
+        await supabase.from('rutas_supervision_eventos').insert({
             ejecucion_id: data.id,
-            latitud: 0, // Should come from request ideally
-            longitud: 0,
+            empleado_id: (dto as any).supervisor_id || null,
             tipo_evento: 'inicio_ruta',
+            lat: null,
+            lng: null,
             observacion: 'Ruta iniciada'
         });
 
         return data;
+    }
+
+    /**
+     * Historial completo de ejecuciones (para Centro de Supervisión Web).
+     * Devuelve datos planos listos para tabla: fecha, supervisor, ruta, estado, horas, cumplimiento.
+     */
+    async findAllEjecuciones(filters: { supervisor_id?: number; fecha_desde?: string; fecha_hasta?: string; estado?: string }) {
+        const supabase = this.supabaseService.getClient();
+        let query = supabase
+            .from('rutas_supervision_ejecucion')
+            .select(`
+                *,
+                supervisor:empleados!supervisor_id(id, nombre_completo, foto_perfil_url),
+                vehiculo:vehiculos(id, placa, tipo),
+                asignacion:rutas_supervision_asignacion(
+                    id, ruta_id,
+                    ruta:rutas_supervision(id, nombre, puntos:rutas_supervision_puntos(id))
+                )
+            `)
+            .order('fecha_inicio', { ascending: false })
+            .limit(500);
+
+        if (filters.supervisor_id) query = query.eq('supervisor_id', filters.supervisor_id);
+        if (filters.estado) query = query.eq('estado', filters.estado);
+        if (filters.fecha_desde) query = query.gte('fecha_inicio', filters.fecha_desde);
+        if (filters.fecha_hasta) query = query.lte('fecha_inicio', `${filters.fecha_hasta}T23:59:59`);
+
+        const { data, error } = await query;
+        if (error) throw error;
+
+        const ids = (data || []).map((e: any) => e.id);
+        let revistasPorEjecucion: Record<number, number> = {};
+        if (ids.length) {
+            const { data: revistas } = await supabase
+                .from('minutas_rutas')
+                .select('ejecucion_id')
+                .in('ejecucion_id', ids);
+            (revistas || []).forEach((r: any) => {
+                revistasPorEjecucion[r.ejecucion_id] = (revistasPorEjecucion[r.ejecucion_id] || 0) + 1;
+            });
+        }
+
+        return (data || []).map((e: any) => {
+            const asig = Array.isArray(e.asignacion) ? e.asignacion[0] : e.asignacion;
+            const ruta = asig ? (Array.isArray(asig.ruta) ? asig.ruta[0] : asig.ruta) : null;
+            const sup = Array.isArray(e.supervisor) ? e.supervisor[0] : e.supervisor;
+            const veh = Array.isArray(e.vehiculo) ? e.vehiculo[0] : e.vehiculo;
+            const totalPuntos = e.puntos_totales || ruta?.puntos?.length || 0;
+            const visitados = revistasPorEjecucion[e.id] || 0;
+            const inicio = e.fecha_inicio ? new Date(e.fecha_inicio) : null;
+            const fin = e.fecha_fin ? new Date(e.fecha_fin) : null;
+            const hhmm = (d: Date | null) => d ? d.toISOString().substring(11, 19) : null;
+            return {
+                id: e.id,
+                supervisor_id: e.supervisor_id,
+                supervisor_nombre: sup?.nombre_completo || 'Supervisor',
+                supervisor_foto: sup?.foto_perfil_url || null,
+                ruta_id: ruta?.id || asig?.ruta_id || null,
+                ruta_nombre: ruta?.nombre || 'Ruta',
+                vehiculo_placa: veh?.placa || null,
+                vehiculo_tipo: veh?.tipo || null,
+                estado: e.estado,
+                fecha: e.fecha_inicio,
+                fecha_inicio: e.fecha_inicio,
+                fecha_fin: e.fecha_fin,
+                hora_inicio: hhmm(inicio),
+                hora_fin: hhmm(fin),
+                duracion_minutos: inicio && fin ? Math.round((fin.getTime() - inicio.getTime()) / 60000) : null,
+                puntos_totales: totalPuntos,
+                puntos_visitados: visitados,
+                revistas: visitados,
+                porcentaje_cumplimiento: totalPuntos ? Math.min(100, Math.round((visitados / totalPuntos) * 100)) : 0,
+                distancia_total_km: e.distancia_total_km || 0,
+                velocidad_maxima_kmh: e.velocidad_maxima_kmh || 0,
+                velocidad_promedio_kmh: e.velocidad_promedio_kmh || 0
+            };
+        });
     }
 
     async finalizarEjecucion(dto: FinalizarRutaEjecucionDto) {
@@ -272,8 +352,11 @@ export class RutasService {
     // 4. EVENTOS (GPS Tracking)
     async registrarEvento(dto: CreateRutaEventoDto) {
         const supabase = this.supabaseService.getClient();
+        const { latitud, longitud, ...rest } = dto as any;
         const { data, error } = await supabase.from('rutas_supervision_eventos').insert({
-            ...dto,
+            ...rest,
+            lat: latitud ?? (dto as any).lat ?? null,
+            lng: longitud ?? (dto as any).lng ?? null,
             fecha: new Date().toISOString()
         }).select().single();
         if (error) throw error;
@@ -292,14 +375,112 @@ export class RutasService {
     }
 
     async getMapa(ejecucionId: number) {
-        // Retorna GeoJSON o lista simple para mapa
+        const supabase = this.supabaseService.getClient();
         const eventos = await this.getEventos(ejecucionId);
-        const path = eventos.filter(e => e.tipo_evento === 'gps' || e.latitud !== 0).map(e => ({
-            lat: e.latitud,
-            lng: e.longitud,
-            timestamp: e.fecha
-        }));
-        return { ruta: path, eventos: eventos.filter(e => e.tipo_evento !== 'gps') };
+
+        const num = (v: any) => (v === null || v === undefined || v === '' ? null : Number(v));
+        const conCoords = (eventos || []).filter((e: any) => num(e.lat) && num(e.lng));
+
+        // Traza GPS (puntos con velocidad/batería cuando existen)
+        const path = conCoords
+            .filter((e: any) => ['gps', 'heartbeat', 'llegada', 'salida', 'inicio_ruta', 'fin_ruta'].includes(e.tipo_evento))
+            .map((e: any) => ({
+                lat: num(e.lat),
+                lng: num(e.lng),
+                latitud: num(e.lat),
+                longitud: num(e.lng),
+                timestamp: e.fecha,
+                tipo_evento: e.tipo_evento,
+                velocidad_kmh: num(e.velocidad_kmh),
+                bateria: e.bateria ?? null,
+                heading: num(e.heading)
+            }));
+
+        // Complementar con empleado_ubicaciones (tracking WebSocket) dentro de la ventana de la ejecución
+        const { data: ejec } = await supabase
+            .from('rutas_supervision_ejecucion')
+            .select('id, supervisor_id, fecha_inicio, fecha_fin, asignacion:rutas_supervision_asignacion(ruta:rutas_supervision(id, nombre, puntos:rutas_supervision_puntos(id, orden, radio_metros, puesto_id, puesto:puestos_trabajo(id, nombre, latitud, longitud))))')
+            .eq('id', ejecucionId)
+            .maybeSingle();
+
+        let extra: any[] = [];
+        if (ejec?.supervisor_id && ejec.fecha_inicio) {
+            let q = supabase
+                .from('empleado_ubicaciones')
+                .select('latitud, longitud, velocidad, bateria, heading, created_at')
+                .eq('empleado_id', ejec.supervisor_id)
+                .gte('created_at', ejec.fecha_inicio)
+                .order('created_at', { ascending: true })
+                .limit(5000);
+            if (ejec.fecha_fin) q = q.lte('created_at', ejec.fecha_fin);
+            const { data: ub } = await q;
+            extra = (ub || []).map((u: any) => ({
+                lat: num(u.latitud),
+                lng: num(u.longitud),
+                latitud: num(u.latitud),
+                longitud: num(u.longitud),
+                timestamp: u.created_at,
+                tipo_evento: 'gps',
+                velocidad_kmh: u.velocidad !== null && u.velocidad !== undefined ? Math.round(Number(u.velocidad) * 3.6 * 10) / 10 : null,
+                bateria: u.bateria ?? null,
+                heading: num(u.heading)
+            }));
+        }
+
+        const merged = [...path, ...extra].sort(
+            (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
+        );
+
+        // Revistas realizadas en la ejecución
+        const { data: revistas } = await supabase
+            .from('minutas_rutas')
+            .select('id, puesto_id, created_at, estado_revista, latitud, longitud, dentro_geocerca, calificacion_porcentaje, puesto:puestos_trabajo(id, nombre, latitud, longitud)')
+            .eq('ejecucion_id', ejecucionId)
+            .order('created_at', { ascending: true });
+
+        // Estadísticas de recorrido
+        let distanciaKm = 0;
+        let vMax = 0;
+        let vSum = 0;
+        let vCount = 0;
+        for (let i = 0; i < merged.length; i++) {
+            const p = merged[i];
+            if (p.velocidad_kmh !== null && p.velocidad_kmh !== undefined) {
+                vMax = Math.max(vMax, p.velocidad_kmh);
+                vSum += p.velocidad_kmh;
+                vCount++;
+            }
+            if (i > 0) distanciaKm += this.haversineKm(merged[i - 1].lat, merged[i - 1].lng, p.lat, p.lng);
+        }
+
+        const asig: any = Array.isArray(ejec?.asignacion) ? ejec?.asignacion[0] : ejec?.asignacion;
+        const rutaPlan: any = asig ? (Array.isArray(asig.ruta) ? asig.ruta[0] : asig.ruta) : null;
+
+        return {
+            ruta: merged,
+            events: merged, // compat. frontend replay
+            eventos: (eventos || []).filter((e: any) => e.tipo_evento !== 'gps'),
+            revistas: revistas || [],
+            ruta_planificada: rutaPlan
+                ? { id: rutaPlan.id, nombre: rutaPlan.nombre, puntos: (rutaPlan.puntos || []).sort((a: any, b: any) => a.orden - b.orden) }
+                : null,
+            estadisticas: {
+                distancia_km: Math.round(distanciaKm * 100) / 100,
+                velocidad_maxima_kmh: Math.round(vMax * 10) / 10,
+                velocidad_promedio_kmh: vCount ? Math.round((vSum / vCount) * 10) / 10 : 0,
+                total_puntos_gps: merged.length,
+                total_revistas: (revistas || []).length
+            }
+        };
+    }
+
+    private haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+        const R = 6371;
+        const dLat = ((lat2 - lat1) * Math.PI) / 180;
+        const dLon = ((lon2 - lon1) * Math.PI) / 180;
+        const a = Math.sin(dLat / 2) ** 2 +
+            Math.cos((lat1 * Math.PI) / 180) * Math.cos((lat2 * Math.PI) / 180) * Math.sin(dLon / 2) ** 2;
+        return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
     }
 
     // ==========================================
@@ -365,7 +546,7 @@ export class RutasService {
                     errores.push({
                         turno_id: turno.id,
                         empleado_id: turno.empleado_id,
-                        empleado_nombre: turno.empleado[0]?.nombre_completo,
+                        empleado_nombre: ((Array.isArray(turno.empleado) ? turno.empleado[0] : turno.empleado) as any)?.nombre_completo,
                         tipo_turno: turno.tipo_turno,
                         asignado: false,
                         mensaje: 'Ya existe una asignación activa para este turno'
@@ -393,7 +574,7 @@ export class RutasService {
                     errores.push({
                         turno_id: turno.id,
                         empleado_id: turno.empleado_id,
-                        empleado_nombre: turno.empleado[0]?.nombre_completo,
+                        empleado_nombre: ((Array.isArray(turno.empleado) ? turno.empleado[0] : turno.empleado) as any)?.nombre_completo,
                         tipo_turno: turno.tipo_turno,
                         asignado: false,
                         mensaje: `No se encontró ruta activa para tipo_turno: ${turno.tipo_turno}`
@@ -427,7 +608,7 @@ export class RutasService {
                     errores.push({
                         turno_id: turno.id,
                         empleado_id: turno.empleado_id,
-                        empleado_nombre: turno.empleado[0]?.nombre_completo,
+                        empleado_nombre: ((Array.isArray(turno.empleado) ? turno.empleado[0] : turno.empleado) as any)?.nombre_completo,
                         tipo_turno: turno.tipo_turno,
                         ruta_id: ruta.id,
                         ruta_nombre: ruta.nombre,
@@ -438,12 +619,12 @@ export class RutasService {
                     asignacionesExitosas.push({
                         turno_id: turno.id,
                         empleado_id: turno.empleado_id,
-                        empleado_nombre: turno.empleado[0]?.nombre_completo,
+                        empleado_nombre: ((Array.isArray(turno.empleado) ? turno.empleado[0] : turno.empleado) as any)?.nombre_completo,
                         tipo_turno: turno.tipo_turno,
                         ruta_id: ruta.id,
                         ruta_nombre: ruta.nombre,
                         vehiculo_id: vehiculo?.vehiculo_id || null,
-                        vehiculo_placa: vehiculo?.vehiculos?.[0]?.placa || null,
+                        vehiculo_placa: ((Array.isArray((vehiculo as any)?.vehiculos) ? (vehiculo as any).vehiculos[0] : (vehiculo as any)?.vehiculos) as any)?.placa || null,
                         asignado: true,
                         mensaje: 'Ruta asignada correctamente'
                     });
@@ -453,7 +634,7 @@ export class RutasService {
                 errores.push({
                     turno_id: turno.id,
                     empleado_id: turno.empleado_id,
-                    empleado_nombre: turno.empleado[0]?.nombre_completo,
+                    empleado_nombre: ((Array.isArray(turno.empleado) ? turno.empleado[0] : turno.empleado) as any)?.nombre_completo,
                     tipo_turno: turno.tipo_turno,
                     asignado: false,
                     mensaje: `Error inesperado: ${error.message}`
@@ -497,8 +678,8 @@ export class RutasService {
         }
 
         // Verificar que es supervisor
-        if (turno.empleado[0]?.rol !== 'supervisor') {
-            throw new BadRequestException(`El empleado del turno no es supervisor (rol: ${turno.empleado[0]?.rol})`);
+        if (((Array.isArray(turno.empleado) ? turno.empleado[0] : turno.empleado) as any)?.rol !== 'supervisor') {
+            throw new BadRequestException(`El empleado del turno no es supervisor (rol: ${((Array.isArray(turno.empleado) ? turno.empleado[0] : turno.empleado) as any)?.rol})`);
         }
 
         // 2. Verificar si ya existe asignación activa
@@ -513,7 +694,7 @@ export class RutasService {
             return {
                 turno_id: dto.turno_id,
                 empleado_id: turno.empleado_id,
-                empleado_nombre: turno.empleado[0]?.nombre_completo,
+                empleado_nombre: ((Array.isArray(turno.empleado) ? turno.empleado[0] : turno.empleado) as any)?.nombre_completo,
                 tipo_turno: turno.tipo_turno,
                 asignado: false,
                 mensaje: 'Ya existe una asignación activa para este turno. Elimínela primero.'
@@ -536,7 +717,7 @@ export class RutasService {
                 return {
                     turno_id: dto.turno_id,
                     empleado_id: turno.empleado_id,
-                    empleado_nombre: turno.empleado[0]?.nombre_completo,
+                    empleado_nombre: ((Array.isArray(turno.empleado) ? turno.empleado[0] : turno.empleado) as any)?.nombre_completo,
                     tipo_turno: turno.tipo_turno,
                     asignado: false,
                     mensaje: `No se encontró ruta activa para tipo_turno: ${turno.tipo_turno}`
@@ -567,7 +748,7 @@ export class RutasService {
                 .maybeSingle();
 
             vehiculoId = vehiculo?.vehiculo_id || null;
-            vehiculoPlaca = vehiculo?.vehiculos?.[0]?.placa || null;
+            vehiculoPlaca = ((Array.isArray((vehiculo as any)?.vehiculos) ? (vehiculo as any).vehiculos[0] : (vehiculo as any)?.vehiculos) as any)?.placa || null;
         } else {
             const { data: vehiculo } = await supabase
                 .from('vehiculos')
@@ -597,7 +778,7 @@ export class RutasService {
         return {
             turno_id: dto.turno_id,
             empleado_id: turno.empleado_id,
-            empleado_nombre: turno.empleado[0]?.nombre_completo,
+            empleado_nombre: ((Array.isArray(turno.empleado) ? turno.empleado[0] : turno.empleado) as any)?.nombre_completo,
             tipo_turno: turno.tipo_turno,
             ruta_id: rutaId,
             ruta_nombre: rutaNombre,
@@ -616,6 +797,7 @@ export class RutasService {
     async consultarAsignaciones(dto: ConsultarAsignacionesDto) {
         const supabase = this.supabaseService.getClient();
 
+        const turnoJoin = dto.fecha ? 'turno:turnos!inner' : 'turno:turnos';
         let query = supabase
             .from('rutas_supervision_asignacion')
             .select(`
@@ -626,7 +808,7 @@ export class RutasService {
                 vehiculo_id,
                 activo,
                 created_at,
-                turno:turnos(
+                ${turnoJoin}(
                     id,
                     fecha,
                     tipo_turno,
@@ -638,10 +820,12 @@ export class RutasService {
                     nombre,
                     tipo_turno
                 ),
-                supervisor:empleados!supervisor_id(
+                supervisor:empleados!supervisor_id!inner(
                     id,
                     nombre_completo,
-                    cedula
+                    cedula,
+                    activo,
+                    foto_perfil_url
                 ),
                 vehiculo:vehiculos(
                     id,
@@ -650,6 +834,8 @@ export class RutasService {
                     marca
                 )
             `)
+            .eq('supervisor.activo', true)
+            .is('supervisor.deleted_at', null)
             .order('created_at', { ascending: false });
 
         // Aplicar filtros

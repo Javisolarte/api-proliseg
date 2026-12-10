@@ -79,27 +79,42 @@ export class JwtAuthGuard implements CanActivate {
       throw new UnauthorizedException("Usuario no encontrado en el token.");
     }
 
-    // ✅ Obtener el perfil completo y empleado_id en paralelo
+    // ✅ Obtener el perfil completo primero (resuelve usuarios_externos.id entero)
     const supabase = this.supabaseService.getClient();
-    const [perfil, empleadoRes] = await Promise.all([
-      this.authService.getProfile(user.id, token),
-      supabase
-        .from('empleados')
-        .select('id')
-        .eq('usuario_id', user.id)
-        .maybeSingle(),
-    ]);
+    const perfil = await this.authService.getProfile(user.id, token);
 
     if (!perfil?.user) {
       throw new InternalServerErrorException("No se pudo obtener el perfil completo del usuario.");
     }
 
-    const empleadoId = empleadoRes?.data?.id || null;
+    // Resolver empleado usando usuarios_externos.id (entero), con fallback por correo
+    let empleadoRow: any = null;
+    const { data: empByUser } = await supabase
+      .from('empleados')
+      .select('id, rol, nombre_completo')
+      .eq('usuario_id', perfil.user.id)
+      .maybeSingle();
+
+    if (empByUser) {
+      empleadoRow = empByUser;
+    } else if (perfil.user.correo || user.email) {
+      const { data: empByEmail } = await supabase
+        .from('empleados')
+        .select('id, rol, nombre_completo')
+        .eq('correo', perfil.user.correo || user.email)
+        .maybeSingle();
+      empleadoRow = empByEmail;
+    }
+
+    const empleadoId = empleadoRow?.id || perfil.user.empleado_id || null;
 
     const userObj = {
       ...user,
       ...perfil.user,
-      empleadoId: empleadoId, // 🔥 Agregado para endpoints de supervisor/empleado
+      auth_user_id: user.id,
+      empleadoId: empleadoId, // 🔥 ID real de tabla empleados para supervisor/vigilante
+      empleado_id: empleadoId,
+      empleadoRol: empleadoRow?.rol || perfil.user.rol || null,
       permisos: perfil.permisos, // 🔥 clave: el guard los podrá leer
     };
 
