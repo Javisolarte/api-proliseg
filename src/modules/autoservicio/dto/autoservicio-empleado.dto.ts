@@ -39,10 +39,10 @@ export class ActivarMiPanicoDto {
 }
 
 export class RegistrarMiAsistenciaEntradaDto {
-    @ApiProperty({ example: 10, description: 'ID del turno asignado' })
+    @ApiProperty({ example: 10, description: 'ID del turno asignado (opcional para técnicos con horario flexible)', required: false })
+    @IsOptional()
     @IsNumber()
-    @IsNotEmpty()
-    turno_id: number;
+    turno_id?: number;
 
     @ApiProperty({ example: '3.4516', description: 'Latitud GPS actual' })
     @IsString()
@@ -54,10 +54,15 @@ export class RegistrarMiAsistenciaEntradaDto {
     @IsNotEmpty()
     longitud: string;
 
-    @ApiProperty({ example: 'Llegué puntual', description: 'Observaciones opcionales', required: false })
+    @ApiProperty({ example: 'Inicio jornada mañana', description: 'Observaciones opcionales', required: false })
     @IsOptional()
     @IsString()
     observaciones?: string;
+
+    @ApiProperty({ example: 'Inicio jornada mañana', description: 'Alias de observaciones enviado por app móvil', required: false })
+    @IsOptional()
+    @IsString()
+    observacion?: string;
 
     @ApiProperty({ example: 'https://...', description: 'URL de la foto de evidencia', required: false })
     @IsOptional()
@@ -71,17 +76,17 @@ export class RegistrarMiAsistenciaEntradaDto {
 }
 
 export class RegistrarMiAsistenciaSalidaDto {
-    @ApiProperty({ example: 10, description: 'ID del turno' })
+    @ApiProperty({ example: 10, description: 'ID del turno (opcional para técnicos con horario flexible)', required: false })
+    @IsOptional()
     @IsNumber()
-    @IsNotEmpty()
-    turno_id: number;
+    turno_id?: number;
 
-    @ApiProperty({ example: 125, description: 'ID del registro de asistencia (entrada) previo' })
+    @ApiProperty({ example: 125, description: 'ID del registro de asistencia (entrada) previo', required: false })
     @IsOptional()
     @IsNumber()
     asistencia_id?: number;
 
-    @ApiProperty({ example: 125, description: 'Alias para asistencia_id' })
+    @ApiProperty({ example: 125, description: 'Alias para asistencia_id', required: false })
     @IsOptional()
     @IsNumber()
     id?: number;
@@ -96,10 +101,15 @@ export class RegistrarMiAsistenciaSalidaDto {
     @IsNotEmpty()
     longitud: string;
 
-    @ApiProperty({ example: 'Turno finalizado sin novedad', description: 'Observaciones opcionales', required: false })
+    @ApiProperty({ example: 'Salida mediodía / almuerzo', description: 'Observaciones opcionales', required: false })
     @IsOptional()
     @IsString()
     observaciones?: string;
+
+    @ApiProperty({ example: 'Salida mediodía / almuerzo', description: 'Alias de observaciones enviado por app móvil', required: false })
+    @IsOptional()
+    @IsString()
+    observacion?: string;
 
     @ApiProperty({ example: 'https://...', description: 'URL de la foto de evidencia', required: false })
     @IsOptional()
@@ -137,4 +147,9 @@ export class RegistrarMiUbicacionDto {
     @IsOptional()
     @IsNumber()
     precision_metros?: number;
+
+    @ApiProperty({ example: 'tracking', description: 'Tipo de punto GPS', required: false })
+    @IsOptional()
+    @IsString()
+    evento?: string;
 }

@@ -1,7 +1,7 @@
-import { Controller, Get, Put, Delete, Body, Param, UseGuards, Post } from "@nestjs/common"
+import { Controller, Get, Put, Patch, Delete, Body, Param, ParseIntPipe, UseGuards, Post } from "@nestjs/common"
 import { ApiTags, ApiOperation, ApiResponse, ApiBearerAuth } from "@nestjs/swagger"
 import { UsuariosService } from "./usuarios.service"
-import type { UpdateUsuarioDto, AsignarModuloDto } from "./dto/usuario.dto"
+import { UpdateUsuarioDto, AsignarModuloDto, ResetUsuarioPasswordDto } from "./dto/usuario.dto"
 import { JwtAuthGuard } from "../auth/guards/jwt-auth.guard"
 import { PermissionsGuard } from "../auth/guards/permissions.guard"
 import { RequirePermissions } from "../auth/decorators/permissions.decorator"
@@ -62,5 +62,16 @@ export class UsuariosController {
   @ApiResponse({ status: 200, description: "Módulo asignado/revocado exitosamente" })
   async asignarModulo(@Param('id') id: number, @Body() asignarModuloDto: AsignarModuloDto) {
     return this.usuariosService.asignarModulo(id, asignarModuloDto)
+  }
+
+  @Patch(":id/reset-password")
+  @RequirePermissions("usuarios.manage")
+  @ApiOperation({ summary: "Restablecer contraseña directamente desde administración" })
+  @ApiResponse({ status: 200, description: "Contraseña restablecida exitosamente" })
+  async resetPassword(
+    @Param("id", ParseIntPipe) id: number,
+    @Body() resetDto: ResetUsuarioPasswordDto,
+  ) {
+    return this.usuariosService.resetPassword(id, resetDto)
   }
 }

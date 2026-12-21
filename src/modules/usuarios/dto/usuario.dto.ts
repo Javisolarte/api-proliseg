@@ -1,5 +1,5 @@
 import { ApiProperty } from "@nestjs/swagger"
-import { IsString, IsOptional, IsBoolean, IsInt } from "class-validator"
+import { IsString, IsOptional, IsBoolean, IsInt, MinLength } from "class-validator"
 
 export class UpdateUsuarioDto {
   @ApiProperty({ example: "Juan Pérez García", required: false })
@@ -41,4 +41,11 @@ export class AsignarModuloDto {
   @ApiProperty({ example: true })
   @IsBoolean()
   concedido: boolean
+}
+
+export class ResetUsuarioPasswordDto {
+  @ApiProperty({ example: "Proliseg2026*", description: "Nueva contraseña (mínimo 6 caracteres)" })
+  @IsString({ message: "La contraseña debe ser una cadena de texto" })
+  @MinLength(6, { message: "La contraseña debe tener al menos 6 caracteres" })
+  password: string
 }

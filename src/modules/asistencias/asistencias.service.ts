@@ -1,4 +1,4 @@
-﻿import {
+import {
   Injectable,
   Logger,
   NotFoundException,
@@ -775,7 +775,7 @@ export class AsistenciasService {
 
     let turnosQuery = db
       .from('turnos')
-      .select('id, fecha, hora_inicio, hora_fin, subpuesto_id, puesto_id');
+      .select('id, fecha, hora_inicio, hora_fin, tipo_turno, subpuesto_id, puesto_id');
 
     if (subpuestoIds.length) {
       turnosQuery = turnosQuery.or(`puesto_id.eq.${puesto_id},subpuesto_id.in.(${subpuestoIds.join(',')})`);
@@ -831,13 +831,34 @@ export class AsistenciasService {
     const turnosMap = new Map((turnos || []).map((t: any) => [t.id, t]));
     const subpuestosMap = new Map((subpuestos || []).map((s: any) => [s.id, s]));
 
-    return [...(data || []), ...legacyNormalizadas].map((asis: any) => {
+    const todosRegistros = [...(data || []), ...legacyNormalizadas];
+    const tramosPorTurno = new Map<string, any[]>();
+    for (const item of todosRegistros) {
+      const k = `${item.turno_id}:${item.empleado_id}`;
+      const arr = tramosPorTurno.get(k) || [];
+      arr.push(item);
+      tramosPorTurno.set(k, arr);
+    }
+    for (const arr of tramosPorTurno.values()) {
+      arr.sort((a, b) => new Date(a.hora_entrada || a.created_at || 0).getTime() - new Date(b.hora_entrada || b.created_at || 0).getTime());
+    }
+
+    return todosRegistros.map((asis: any) => {
       const turno = turnosMap.get(asis.turno_id) as any;
       const subpuesto = turno ? subpuestosMap.get(turno.subpuesto_id) : null;
+      const esFlexible = String(turno?.tipo_turno || '').toUpperCase() === 'FLEXIBLE';
+      const grupoTramos = tramosPorTurno.get(`${asis.turno_id}:${asis.empleado_id}`) || [];
+      const indiceTramo = grupoTramos.findIndex((x) => x.id === asis.id) + 1;
+
       let detalle_ingreso = 'A tiempo';
       let minutos_retraso = 0;
 
-      if (asis.hora_entrada && turno?.hora_inicio) {
+      if (esFlexible) {
+        detalle_ingreso = grupoTramos.length > 1
+          ? `Flexible (Tramo #${indiceTramo})`
+          : 'Horario Flexible';
+        minutos_retraso = 0;
+      } else if (asis.hora_entrada && turno?.hora_inicio) {
         const entrada = new Date(asis.hora_entrada);
         const [h, m] = turno.hora_inicio.split(':');
         const programada = new Date(turno.fecha);
@@ -848,6 +869,8 @@ export class AsistenciasService {
 
       return {
         ...asis,
+        tramo_numero: indiceTramo || 1,
+        total_tramos_dia: grupoTramos.length || 1,
         detalle_ingreso,
         minutos_retraso,
         turno: turno ? { ...turno, subpuesto } : null
@@ -860,15 +883,18 @@ export class AsistenciasService {
   // ============================================================
   async getMonitoreoHoy() {
     const db = this.supabase.getClient();
-    const hoy = new Date().toISOString().split('T')[0];
+    const ahoraColombia = getColombiaTime();
+    const hoy = ahoraColombia.toISOString().split('T')[0];
 
-    // 1. Obtener todos los turnos programados para hoy
+    // 1. Obtener todos los turnos programados para hoy (en hora Colombia)
     const { data: turnos, error } = await db
       .from('turnos')
       .select(`
         id,
+        puesto_id,
         hora_inicio,
         hora_fin,
+        tipo_turno,
         estado_turno,
         empleado:empleado_id (id, nombre_completo),
         subpuesto:subpuesto_id (
@@ -889,9 +915,6 @@ export class AsistenciasService {
 
     if (error) throw new BadRequestException(error.message);
 
-    // 2. Clasificar turnos
-    const ahora = new Date();
-
     const resumen = {
       total: turnos?.length || 0,
       en_sitio: 0,
@@ -904,25 +927,30 @@ export class AsistenciasService {
 
     try {
       const detalle = turnos?.map(t => {
-        const asistencia = Array.isArray(t.asistencia) ? t.asistencia[0] : t.asistencia;
+        const tramos = (Array.isArray(t.asistencia) ? [...t.asistencia] : (t.asistencia ? [t.asistencia] : []))
+          .sort((a: any, b: any) => new Date(a.hora_entrada || 0).getTime() - new Date(b.hora_entrada || 0).getTime());
+        const tramoActivo = tramos.find((a: any) => !a.hora_salida);
+        const ultimoTramo = tramos.length > 0 ? tramos[tramos.length - 1] : null;
+        const asistenciaRef = tramoActivo || ultimoTramo;
+        const esFlexible = String((t as any).tipo_turno || '').toUpperCase() === 'FLEXIBLE';
+
         let status = 'pendiente';
 
-        if (asistencia) {
-          if (asistencia.hora_salida) {
-            status = 'completado';
-            resumen.completados++;
-          } else {
-            status = 'en_sitio';
-            resumen.en_sitio++;
-          }
+        if (tramoActivo) {
+          status = 'en_sitio';
+          resumen.en_sitio++;
+        } else if (ultimoTramo) {
+          status = 'completado';
+          resumen.completados++;
+        } else if (esFlexible) {
+          status = 'pendiente';
+          resumen.pendientes_iniciar++;
         } else {
-          // Verificar si ya deberÃ­a haber llegado
           if (t.hora_inicio) {
             const [h, m] = t.hora_inicio.split(':');
-            const start = new Date();
-            start.setHours(parseInt(h), parseInt(m), 0);
+            const start = new Date(`${hoy}T${h.padStart(2, '0')}:${m.padStart(2, '0')}:00.000Z`);
 
-            if (ahora > start) {
+            if (ahoraColombia > start) {
               status = 'ausente';
               resumen.ausentes++;
             } else {
@@ -950,15 +978,17 @@ export class AsistenciasService {
 
         return {
           turno_id: t.id,
+          puesto_id: subpuestoPuesto?.id || (t as any).puesto_id,
           empleado_id: empleado?.id,
           empleado: empleado?.nombre_completo || 'Desconocido',
           puesto: subpuestoPuesto?.nombre || 'No especificado',
           subpuesto: subpuesto?.nombre || 'Sin subpuesto',
-          hora_inicio: t.hora_inicio,
-          hora_fin: t.hora_fin,
+          hora_inicio: esFlexible ? 'Horario Flexible' : t.hora_inicio,
+          hora_fin: esFlexible ? `${tramos.length} ${tramos.length === 1 ? 'tramo' : 'tramos'}` : t.hora_fin,
           status,
-          hora_entrada: asistencia?.hora_entrada || null,
-          foto_entrada: asistencia?.foto_entrada || null
+          tramos_hoy: tramos.length,
+          hora_entrada: asistenciaRef?.hora_entrada || null,
+          foto_entrada: asistenciaRef?.foto_entrada || null
         };
       });
 
@@ -1115,33 +1145,130 @@ export class AsistenciasService {
   /**
    * ðŸ—ºï¸ Obtener el recorrido GPS de un empleado para su turno actual o mÃ¡s reciente de hoy
    */
-  async getTrackingHoy(empleado_id: number) {
+  private colombiaWallClockToUtcIso(rawTs: string, bufferMinutes = 0): string {
+    const clean = String(rawTs).trim().replace(' ', 'T').replace(/Z$/i, '').replace(/[+-]\d{2}:\d{2}$/, '');
+    const dt = new Date(`${clean}-05:00`);
+    if (Number.isNaN(dt.getTime())) {
+      return new Date().toISOString();
+    }
+    if (bufferMinutes !== 0) {
+      dt.setMinutes(dt.getMinutes() + bufferMinutes);
+    }
+    return dt.toISOString();
+  }
+
+  async getTrackingHoy(empleado_id: number, fecha?: string, asistencia_id?: number) {
     const db = this.supabase.getClient();
 
-    // 1. Buscar la asistencia activa/reciente de hoy
-    const { data: asistencia, error } = await db
+    let targetFecha = fecha ? fecha.slice(0, 10) : '';
+
+    if (asistencia_id) {
+      const { data: asisTarget } = await db
+        .from('turnos_asistencia')
+        .select('id, hora_entrada')
+        .eq('id', asistencia_id)
+        .eq('empleado_id', empleado_id)
+        .maybeSingle();
+      if (asisTarget?.hora_entrada) {
+        targetFecha = String(asisTarget.hora_entrada).slice(0, 10);
+      }
+    }
+
+    if (!targetFecha) {
+      const { data: ultimaAsis, error: errUlt } = await db
+        .from('turnos_asistencia')
+        .select('id, hora_entrada')
+        .eq('empleado_id', empleado_id)
+        .not('hora_entrada', 'is', null)
+        .order('hora_entrada', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      if (errUlt) {
+        this.logger.error(`Error buscando asistencia para tracking: ${errUlt.message}`);
+        throw new BadRequestException("No se pudo obtener la información de asistencia");
+      }
+      if (!ultimaAsis?.hora_entrada) {
+        throw new NotFoundException("No hay registros de asistencia para este empleado.");
+      }
+      targetFecha = String(ultimaAsis.hora_entrada).slice(0, 10);
+    }
+
+    const { data: tramosRaw, error } = await db
       .from('turnos_asistencia')
-      .select('id, hora_entrada, hora_salida')
+      .select('id, hora_entrada, hora_salida, latitud_entrada, longitud_entrada, latitud_salida, longitud_salida')
       .eq('empleado_id', empleado_id)
-      .order('hora_entrada', { ascending: false })
-      .limit(1)
-      .maybeSingle();
+      .gte('hora_entrada', `${targetFecha}T00:00:00`)
+      .lte('hora_entrada', `${targetFecha}T23:59:59`)
+      .order('hora_entrada', { ascending: true });
 
     if (error) {
-      this.logger.error(`Error buscando asistencia para tracking: ${error.message}`);
-      throw new BadRequestException("No se pudo obtener la informaciÃ³n de asistencia");
+      this.logger.error(`Error consultando tramos de asistencia: ${error.message}`);
+      throw new BadRequestException("No se pudieron consultar los tramos de asistencia");
     }
 
-    if (!asistencia) {
-      throw new NotFoundException("No hay registros de asistencia para este empleado hoy.");
+    const tramos = tramosRaw || [];
+    if (!tramos.length) {
+      return [];
     }
 
-    // 2. Definir rango de bÃºsqueda: desde la entrada hasta la salida (o ahora si estÃ¡ activo)
-    const desde = asistencia.hora_entrada;
-    const hasta = asistencia.hora_salida || new Date().toISOString();
+    const consolidatedPoints: any[] = [];
 
-    // 3. Consultar historial de ubicaciones
-    return this.ubicaciones.getHistorial(empleado_id, { desde, hasta });
+    for (let i = 0; i < tramos.length; i++) {
+      const tramo = tramos[i];
+      const tramoNum = i + 1;
+      const desdeUtc = this.colombiaWallClockToUtcIso(tramo.hora_entrada, -2);
+      const hastaUtc = tramo.hora_salida
+        ? this.colombiaWallClockToUtcIso(tramo.hora_salida, 2)
+        : new Date().toISOString();
+
+      const latE = parseFloat(tramo.latitud_entrada);
+      const lngE = parseFloat(tramo.longitud_entrada);
+      if (!Number.isNaN(latE) && !Number.isNaN(lngE) && latE !== 0 && lngE !== 0) {
+        consolidatedPoints.push({
+          id: `entrada-${tramo.id}`,
+          empleado_id,
+          latitud: latE,
+          longitud: lngE,
+          evento: 'entrada_asistencia',
+          tramo_numero: tramoNum,
+          asistencia_id: tramo.id,
+          created_at: this.colombiaWallClockToUtcIso(tramo.hora_entrada, 0),
+        });
+      }
+
+      const puntosTramo = await this.ubicaciones.getHistorial(empleado_id, {
+        desde: desdeUtc,
+        hasta: hastaUtc,
+      });
+
+      for (const p of puntosTramo || []) {
+        consolidatedPoints.push({
+          ...p,
+          tramo_numero: tramoNum,
+          asistencia_id: tramo.id,
+        });
+      }
+
+      if (tramo.hora_salida) {
+        const latS = parseFloat(tramo.latitud_salida);
+        const lngS = parseFloat(tramo.longitud_salida);
+        if (!Number.isNaN(latS) && !Number.isNaN(lngS) && latS !== 0 && lngS !== 0) {
+          consolidatedPoints.push({
+            id: `salida-${tramo.id}`,
+            empleado_id,
+            latitud: latS,
+            longitud: lngS,
+            evento: 'salida_asistencia',
+            tramo_numero: tramoNum,
+            asistencia_id: tramo.id,
+            created_at: this.colombiaWallClockToUtcIso(tramo.hora_salida, 0),
+          });
+        }
+      }
+    }
+
+    return consolidatedPoints;
   }
 }
 

@@ -2,6 +2,7 @@ import {
   Injectable,
   UnauthorizedException,
   BadRequestException,
+  NotFoundException,
   InternalServerErrorException,
   Logger,
 } from '@nestjs/common';
@@ -208,29 +209,74 @@ export class AuthService {
    */
   async register(registerDto: RegisterDto) {
     const supabaseAdmin = this.supabaseService.getSupabaseAdminClient();
-    const supabase = this.supabaseService.getClient();
+    const email = registerDto.email.trim().toLowerCase();
+    const cedula = registerDto.cedula.trim();
+    const nombreCompleto = registerDto.nombre_completo.trim();
+    const telefono = registerDto.telefono?.trim() || null;
+    const rol = (registerDto.rol || 'vigilante').trim();
 
     try {
-      this.logger.log(`🟢 Registrando nuevo usuario: ${registerDto.email}`);
+      this.logger.log(`🟢 Registrando nuevo usuario: ${email} (C.C. ${cedula}, rol: ${rol})`);
 
-      // 🔐 Crear usuario en Auth
+      // 1. Pre-validar duplicados en usuarios_externos para devolver mensajes claros
+      const { data: existingByCedula } = await supabaseAdmin
+        .from('usuarios_externos')
+        .select('id, correo')
+        .eq('cedula', cedula)
+        .maybeSingle();
+
+      if (existingByCedula) {
+        throw new BadRequestException({
+          message: `Ya existe un usuario registrado con la cédula ${cedula}.`,
+        });
+      }
+
+      const { data: existingByEmail } = await supabaseAdmin
+        .from('usuarios_externos')
+        .select('id, cedula')
+        .eq('correo', email)
+        .maybeSingle();
+
+      if (existingByEmail) {
+        throw new BadRequestException({
+          message: `Ya existe un usuario registrado con el correo ${email}.`,
+        });
+      }
+
+      // Validar que el rol exista en tabla roles (FK usuarios_externos_rol_fkey)
+      const { data: rolRow } = await supabaseAdmin
+        .from('roles')
+        .select('nombre')
+        .eq('nombre', rol)
+        .maybeSingle();
+
+      if (!rolRow) {
+        throw new BadRequestException({
+          message: `El rol "${rol}" no existe o no está habilitado en el sistema.`,
+        });
+      }
+
+      // 2. Crear usuario en Supabase Auth
       const { data: authData, error: authError } =
         await supabaseAdmin.auth.admin.createUser({
-          email: registerDto.email,
+          email,
           password: registerDto.password,
           email_confirm: true,
           user_metadata: {
-            nombre_completo: registerDto.nombre_completo,
-            cedula: registerDto.cedula,
-            telefono: registerDto.telefono,
-            rol: registerDto.rol || 'vigilante',
+            nombre_completo: nombreCompleto,
+            cedula,
+            telefono,
+            rol,
           },
         });
 
       if (authError) {
         this.logger.error(`❌ Error de Supabase Auth: ${authError.message}`);
+        const msg = authError.message.toLowerCase().includes('already')
+          ? `El correo ${email} ya está registrado en autenticación.`
+          : 'Error al registrar usuario en Supabase Auth';
         throw new BadRequestException({
-          message: 'Error al registrar usuario en Supabase Auth',
+          message: msg,
           supabase_error: authError.message,
         });
       }
@@ -241,37 +287,70 @@ export class AuthService {
         );
       }
 
-      // 🧩 Insertar datos en la tabla usuarios_externos
-      const { data: usuarioExterno, error: userError } = await supabase
+      // 3. Insertar o actualizar en usuarios_externos usando supabaseAdmin (bypass RLS y tolerante a trigger en auth.users)
+      const { data: existingTriggered } = await supabaseAdmin
         .from('usuarios_externos')
-        .insert({
-          user_id: authData.user.id,
-          nombre_completo: registerDto.nombre_completo,
-          cedula: registerDto.cedula,
-          correo: registerDto.email,
-          telefono: registerDto.telefono,
-          rol: registerDto.rol || 'vigilante',
-          estado: true,
-        })
-        .select()
-        .single();
+        .select('*')
+        .eq('user_id', authData.user.id)
+        .maybeSingle();
 
-      if (userError) {
-        this.logger.error(`❌ Error de Base de Datos (usuarios_externos): ${userError.message}`);
-        // ❌ Revertir creación si falla
+      let usuarioExterno: any = null;
+      let userError: any = null;
+
+      if (existingTriggered) {
+        const res = await supabaseAdmin
+          .from('usuarios_externos')
+          .update({
+            nombre_completo: nombreCompleto,
+            cedula,
+            correo: email,
+            telefono,
+            rol,
+            estado: true,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', existingTriggered.id)
+          .select()
+          .single();
+        usuarioExterno = res.data;
+        userError = res.error;
+      } else {
+        const res = await supabaseAdmin
+          .from('usuarios_externos')
+          .insert({
+            user_id: authData.user.id,
+            nombre_completo: nombreCompleto,
+            cedula,
+            correo: email,
+            telefono,
+            rol,
+            estado: true,
+          })
+          .select()
+          .single();
+        usuarioExterno = res.data;
+        userError = res.error;
+      }
+
+      if (userError || !usuarioExterno) {
+        const detail = userError?.message || 'Error desconocido al guardar perfil';
+        this.logger.error(`❌ Error de Base de Datos (usuarios_externos): ${detail}`);
         await supabaseAdmin.auth.admin.deleteUser(authData.user.id);
         throw new BadRequestException({
-          message: 'Error al crear usuario en base de datos',
-          supabase_error: userError.message,
+          message: `Error al crear usuario en base de datos: ${detail}`,
+          supabase_error: detail,
         });
       }
 
-      // ⚙️ Asignar módulos automáticamente (trigger o RPC)
-      await supabase.rpc('asignar_modulos_usuario', {
+      // 4. Asignar módulos automáticamente usando supabaseAdmin
+      const { error: rpcError } = await supabaseAdmin.rpc('asignar_modulos_usuario', {
         p_usuario_id: usuarioExterno.id,
       });
+      if (rpcError) {
+        this.logger.warn(`⚠️ RPC asignar_modulos_usuario advirtió: ${rpcError.message}`);
+      }
 
-      this.logger.log(`✅ Usuario creado exitosamente: ${registerDto.email}`);
+      this.logger.log(`✅ Usuario creado exitosamente: ${email}`);
 
       return {
         success: true,
@@ -460,6 +539,63 @@ export class AuthService {
         ? err
         : new InternalServerErrorException('Error interno al actualizar estado.');
     }
+  }
+
+  /**
+   * 🔑 ADMIN RESET PASSWORD: Cambia la contraseña de un usuario directamente sin requerir email
+   */
+  async adminResetPassword(usuarioExternoId: number, newPassword: string) {
+    const supabaseAdmin = this.supabaseService.getSupabaseAdminClient();
+
+    if (!newPassword || newPassword.trim().length < 6) {
+      throw new BadRequestException('La nueva contraseña debe tener al menos 6 caracteres.');
+    }
+
+    const { data: currentUser, error: findError } = await supabaseAdmin
+      .from('usuarios_externos')
+      .select('id, user_id, correo, nombre_completo')
+      .eq('id', usuarioExternoId)
+      .single();
+
+    if (findError || !currentUser) {
+      throw new NotFoundException(`Usuario con ID ${usuarioExternoId} no encontrado.`);
+    }
+
+    if (!currentUser.user_id) {
+      throw new BadRequestException('El usuario no tiene una cuenta de autenticación vinculada.');
+    }
+
+    const { error: authUpdateError } = await supabaseAdmin.auth.admin.updateUserById(
+      currentUser.user_id,
+      { password: newPassword }
+    );
+
+    if (authUpdateError) {
+      this.logger.error(`❌ Error al restablecer contraseña Auth: ${authUpdateError.message}`);
+      throw new BadRequestException({
+        message: `Error al actualizar la contraseña en Supabase Auth: ${authUpdateError.message}`,
+        supabase_error: authUpdateError.message,
+      });
+    }
+
+    // Limpiar bloqueos por intentos fallidos si existían
+    await supabaseAdmin
+      .from('usuarios_externos')
+      .update({
+        bloqueado: false,
+        intentos_fallidos: 0,
+        bloqueado_hasta: null,
+        bloqueado_motivo: null,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', usuarioExternoId);
+
+    this.logger.log(`✅ Contraseña restablecida directamente para usuario ID ${usuarioExternoId} (${currentUser.correo})`);
+
+    return {
+      success: true,
+      message: 'Contraseña restablecida exitosamente.',
+    };
   }
 
   /**

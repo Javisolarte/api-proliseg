@@ -1,10 +1,15 @@
-import { Injectable, NotFoundException } from "@nestjs/common"
+import { Injectable, NotFoundException, Inject, forwardRef } from "@nestjs/common"
 import { SupabaseService } from "../supabase/supabase.service"
-import type { UpdateUsuarioDto, AsignarModuloDto } from "./dto/usuario.dto"
+import { AuthService } from "../auth/auth.service"
+import type { UpdateUsuarioDto, AsignarModuloDto, ResetUsuarioPasswordDto } from "./dto/usuario.dto"
 
 @Injectable()
 export class UsuariosService {
-  constructor(private readonly supabaseService: SupabaseService) {
+  constructor(
+    private readonly supabaseService: SupabaseService,
+    @Inject(forwardRef(() => AuthService))
+    private readonly authService: AuthService,
+  ) {
     console.log("🧩 Construyendo UsuariosService")
   }
 
@@ -175,5 +180,9 @@ export class UsuariosService {
       if (error) throw error
       return data
     }
+  }
+
+  async resetPassword(usuarioId: number, dto: ResetUsuarioPasswordDto) {
+    return this.authService.adminResetPassword(usuarioId, dto.password)
   }
 }

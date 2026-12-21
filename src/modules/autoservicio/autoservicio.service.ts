@@ -814,42 +814,248 @@ export class AutoservicioService {
         return data;
     }
 
-    async marcarAsistenciaEntrada(userId: number, dto: RegistrarMiAsistenciaEntradaDto) {
-        dto.foto_url = await this.ensureAsistenciaFotoUrl(dto.foto_url, (dto as any).foto, userId, dto.turno_id, 'entrada');
-        console.log(`ðŸ“¥ [AutoservicioService] Intentando registrar ENTRADA para usuario ${userId}:`, {
-            turno_id: dto.turno_id,
-            lat: dto.latitud,
-            lng: dto.longitud,
-            tiene_foto: !!dto.foto_url
-        });
+    private esPersonalTecnico(empBasic: any, usuarioRol?: string): boolean {
+        return [empBasic?.rol, empBasic?.cargo_oficial, usuarioRol]
+            .some((r) => /tecnic|técnic/i.test(String(r || '')));
+    }
+
+    /**
+     * Asegura que exista el puesto operativo "OPERACIONES TÉCNICAS" (y su subpuesto)
+     * y retorna o crea automáticamente el turno flexible del día para el técnico,
+     * permitiendo múltiples tramos de entrada/salida visibles en Centro de Asistencias.
+     */
+    private async asegurarTurnoFlexibleTecnico(empleadoId: number, fechaColombia: string) {
         const supabase = this.supabaseService.getClient();
 
-        // 1. Obtener datos del empleado y verificar permiso
-        const { data: empBasic } = await supabase.from('empleados').select('id, nombre_completo, rol, cargo_oficial, sede_id').eq('usuario_id', userId).single();
+        // 1. Si el técnico ya tiene un turno creado hoy (manual o automático), reutilizarlo
+        const { data: turnoHoy } = await supabase
+            .from('turnos')
+            .select('id, puesto_id, subpuesto_id, empleado_id, fecha, hora_inicio, hora_fin, tipo_turno, estado_turno')
+            .eq('empleado_id', empleadoId)
+            .eq('fecha', fechaColombia)
+            .order('id', { ascending: true })
+            .limit(1)
+            .maybeSingle();
+
+        if (turnoHoy) {
+            return turnoHoy;
+        }
+
+        // 2. Buscar puesto "OPERACIONES TÉCNICAS"
+        let { data: puesto } = await supabase
+            .from('puestos_trabajo')
+            .select('id, nombre, contrato_id')
+            .or('nombre.ilike.%OPERACIONES TÉCNICAS%,nombre.ilike.%OPERACIONES TECNICAS%')
+            .is('deleted_at', null)
+            .eq('activo', true)
+            .order('id', { ascending: true })
+            .limit(1)
+            .maybeSingle();
+
+        // 3. Auto-provisionar el puesto una única vez si aún no existe en BD
+        if (!puesto) {
+            let { data: cliente } = await supabase
+                .from('clientes')
+                .select('id')
+                .ilike('nombre_empresa', '%PROLISEG%')
+                .order('id', { ascending: true })
+                .limit(1)
+                .maybeSingle();
+
+            if (!cliente) {
+                const { data: nuevoCliente } = await supabase
+                    .from('clientes')
+                    .insert({
+                        nombre_empresa: 'PROLISEG LTDA - OPERACIÓN INTERNA',
+                        direccion: 'Itinerario Móvil / Campo',
+                        activo: true
+                    })
+                    .select('id')
+                    .single();
+                cliente = nuevoCliente;
+            }
+
+            let { data: contrato } = await supabase
+                .from('contratos')
+                .select('id')
+                .eq('cliente_id', cliente!.id)
+                .eq('estado', true)
+                .order('id', { ascending: true })
+                .limit(1)
+                .maybeSingle();
+
+            if (!contrato) {
+                const { data: nuevoContrato } = await supabase
+                    .from('contratos')
+                    .insert({
+                        cliente_id: cliente!.id,
+                        valor: 0,
+                        guardas_activos: 0,
+                        fecha_inicio: fechaColombia,
+                        estado: true,
+                        estado_firma: 'firmado'
+                    })
+                    .select('id')
+                    .single();
+                contrato = nuevoContrato;
+            }
+
+            const { data: nuevoPuesto, error: errPuesto } = await supabase
+                .from('puestos_trabajo')
+                .insert({
+                    contrato_id: contrato!.id,
+                    nombre: 'OPERACIONES TÉCNICAS',
+                    direccion: 'Ubicación Variable / Campo',
+                    ciudad: 'Cali',
+                    activo: true,
+                    codigo_puesto: 'OP-TEC'
+                })
+                .select('id, nombre, contrato_id')
+                .single();
+
+            if (errPuesto) throw new BadRequestException(`No se pudo preparar puesto técnico: ${errPuesto.message}`);
+            puesto = nuevoPuesto;
+        }
+
+        // 4. Resolver o crear subpuesto "Técnicos en Campo"
+        let { data: subpuesto } = await supabase
+            .from('subpuestos_trabajo')
+            .select('id, nombre')
+            .eq('puesto_id', puesto!.id)
+            .eq('activo', true)
+            .order('id', { ascending: true })
+            .limit(1)
+            .maybeSingle();
+
+        if (!subpuesto) {
+            const { data: nuevoSub } = await supabase
+                .from('subpuestos_trabajo')
+                .insert({
+                    puesto_id: puesto!.id,
+                    nombre: 'Técnicos en Campo',
+                    descripcion: 'Personal técnico con horario y ubicación flexible',
+                    activo: true,
+                    guardas_activos: 1
+                })
+                .select('id, nombre')
+                .single();
+            subpuesto = nuevoSub;
+        } else if (subpuesto.nombre === 'General') {
+            await supabase
+                .from('subpuestos_trabajo')
+                .update({
+                    nombre: 'Técnicos en Campo',
+                    descripcion: 'Personal técnico con horario y ubicación flexible'
+                })
+                .eq('id', subpuesto.id);
+        }
+
+        // 5. Crear turno flexible del día para el técnico
+        const { data: nuevoTurno, error: errTurno } = await supabase
+            .from('turnos')
+            .insert({
+                empleado_id: empleadoId,
+                puesto_id: puesto!.id,
+                subpuesto_id: subpuesto!.id,
+                fecha: fechaColombia,
+                hora_inicio: '07:00:00',
+                hora_fin: '18:00:00',
+                tipo_turno: 'FLEXIBLE',
+                estado_turno: 'parcial',
+                duracion_horas: 8,
+                observaciones: 'Jornada técnica flexible con ubicación variable'
+            })
+            .select('id, puesto_id, subpuesto_id, empleado_id, fecha, hora_inicio, hora_fin, tipo_turno, estado_turno')
+            .single();
+
+        if (errTurno) throw new BadRequestException(`No se pudo generar turno flexible: ${errTurno.message}`);
+        return nuevoTurno;
+    }
+
+    async marcarAsistenciaEntrada(userId: number, dto: RegistrarMiAsistenciaEntradaDto) {
+        const supabase = this.supabaseService.getClient();
+
+        // 1. Obtener datos del empleado y su rol real (empleados + usuarios_externos)
+        const { data: empBasic } = await supabase
+            .from('empleados')
+            .select('id, nombre_completo, rol, cargo_oficial, sede_id, usuario:usuario_id(rol)')
+            .eq('usuario_id', userId)
+            .single();
         if (!empBasic) throw new NotFoundException('Empleado no encontrado');
 
-        // 2. Verificar si existe turno id
+        const usuarioObj = Array.isArray((empBasic as any).usuario) ? (empBasic as any).usuario[0] : (empBasic as any).usuario;
+        const esTecnico = this.esPersonalTecnico(empBasic, usuarioObj?.rol);
+
+        const now = getColombiaTime();
+        const hoyColombia = now.toISOString().slice(0, 10);
+
+        // 2. Verificar si existe algún tramo de asistencia sin cerrar
+        const { data: abierta } = await supabase
+            .from('turnos_asistencia')
+            .select('id, turno_id, hora_entrada, observaciones')
+            .eq('empleado_id', empBasic.id)
+            .is('hora_salida', null)
+            .order('hora_entrada', { ascending: false })
+            .limit(1)
+            .maybeSingle();
+
+        if (abierta) {
+            const fechaAbierta = String(abierta.hora_entrada || '').slice(0, 10);
+            if (fechaAbierta === hoyColombia) {
+                throw new BadRequestException('Ya tienes una entrada activa hoy. Marca la salida primero para abrir un nuevo tramo.');
+            } else if (esTecnico && fechaAbierta) {
+                // Autocerrar tramo olvidado de un día anterior para jamás bloquear el inicio de jornada del técnico
+                const cierrePrevioIso = `${fechaAbierta}T23:59:00.000Z`;
+                await supabase
+                    .from('turnos_asistencia')
+                    .update({
+                        hora_salida: cierrePrevioIso,
+                        estado_asistencia: 'cumplido',
+                        observaciones: `${abierta.observaciones || ''} | Cierre automático fin de día previo`.trim()
+                    })
+                    .eq('id', abierta.id);
+                if (abierta.turno_id) {
+                    await supabase.from('turnos').update({ estado_turno: 'cumplido' }).eq('id', abierta.turno_id);
+                }
+            }
+        }
+
+        // 3. Resolver turno del empleado (o auto-vincular turno flexible diario en OPERACIONES TÉCNICAS)
         let turno: any = null;
         if (dto.turno_id && dto.turno_id > 0) {
             const { data: tData } = await supabase
                 .from('turnos')
-                .select(`
-                    id, subpuesto_id, empleado_id, fecha, hora_inicio, hora_fin, tipo_turno
-                `)
+                .select('id, puesto_id, subpuesto_id, empleado_id, fecha, hora_inicio, hora_fin, tipo_turno')
                 .eq('id', dto.turno_id)
                 .maybeSingle();
 
             if (tData) {
                 if (tData.empleado_id !== empBasic.id) throw new ForbiddenException('Este turno no te pertenece');
-                turno = tData;
+                if (!esTecnico || String(tData.fecha || '').slice(0, 10) === hoyColombia) {
+                    turno = tData;
+                }
             }
         }
 
-        // 3. Verificar ventana de tiempo si tiene turno asignado
-        const now = getColombiaTime();
-        let observaciones_calculadas = 'Entrada Normal (Oficina/Administrativo/Técnico)';
+        if (!turno && esTecnico) {
+            turno = await this.asegurarTurnoFlexibleTecnico(empBasic.id, hoyColombia);
+        }
 
-        if (turno) {
+        const effectiveTurnoId: number | undefined = turno?.id || dto.turno_id || undefined;
+        dto.foto_url = await this.ensureAsistenciaFotoUrl(dto.foto_url, (dto as any).foto, userId, effectiveTurnoId, 'entrada');
+        console.log(`📥 [AutoservicioService] Intentando registrar ENTRADA para usuario ${userId}:`, {
+            turno_id: effectiveTurnoId,
+            esTecnico,
+            lat: dto.latitud,
+            lng: dto.longitud,
+            tiene_foto: !!dto.foto_url
+        });
+
+        const esFlexible = esTecnico || String(turno?.tipo_turno || '').toUpperCase() === 'FLEXIBLE';
+        let observaciones_calculadas = 'Entrada Normal.';
+
+        // 4. Ventana de horario (solo aplica a turnos fijos; técnicos tienen horario 100% flexible)
+        if (turno && !esFlexible) {
             const [h, m, s] = (turno.hora_inicio || '00:00:00').split(':');
             const turnoFechaInicio = new Date(turno.fecha);
             turnoFechaInicio.setHours(parseInt(h), parseInt(m), parseInt(s || '0'));
@@ -865,9 +1071,20 @@ export class AutoservicioService {
             } else {
                 observaciones_calculadas = 'Entrada Normal.';
             }
+        } else if (esFlexible) {
+            let numeroTramo = 1;
+            if (effectiveTurnoId) {
+                const { count } = await supabase
+                    .from('turnos_asistencia')
+                    .select('id', { count: 'exact', head: true })
+                    .eq('turno_id', effectiveTurnoId)
+                    .eq('empleado_id', empBasic.id);
+                numeroTramo = (count || 0) + 1;
+            }
+            observaciones_calculadas = `Horario Flexible - Entrada #${numeroTramo}.`;
         }
 
-        // 4. Validar distancia (1000m)
+        // 5. Validar distancia (1000m solo para guardas de puesto fijo; técnicos tienen ubicación variable)
         let subpuesto: any = null;
         if (turno?.subpuesto_id) {
             const { data } = await supabase.from('subpuestos_trabajo').select('*, puesto:puesto_id(*)').eq('id', turno.subpuesto_id).maybeSingle();
@@ -886,78 +1103,95 @@ export class AutoservicioService {
         }
 
         const rolNorm = (empBasic.rol || empBasic.cargo_oficial || '').toString().toLowerCase();
-        const esMovil = rolNorm === 'tecnico' || rolNorm === 'técnico' || rolNorm.includes('supervisor');
+        const esMovil = esFlexible || rolNorm.includes('supervisor');
 
         if (puesto && distancia > 1000 && !esMovil) {
             throw new ForbiddenException(`Estás fuera del rango permitido (${Math.round(distancia)}m). Máximo 1000m.`);
         }
 
-        if (dto.observaciones) observaciones_calculadas += ` Nota: ${dto.observaciones}`;
+        const notaUsuario = (dto.observaciones || (dto as any).observacion || '').toString().trim();
+        if (notaUsuario) observaciones_calculadas += ` Nota: ${notaUsuario}`;
 
-        try {
-            const empleadoIA = { nombre: empBasic.nombre_completo };
-            const puestoIA = puesto || { nombre: 'Itinerario Técnico / Móvil' };
-            const iaRes = await analizarAsistenciaIA(this.gemini, empleadoIA, puestoIA, distancia, 'entrada', dto.foto_url);
-            observaciones_calculadas += ` | IA: ${iaRes}`;
-        } catch (e) {
-            console.warn(`IA Analysis failed: ${e.message}`);
+        if (!esFlexible) {
+            try {
+                const empleadoIA = { nombre: empBasic.nombre_completo };
+                const puestoIA = puesto || { nombre: 'Itinerario Técnico / Móvil' };
+                const iaRes = await analizarAsistenciaIA(this.gemini, empleadoIA, puestoIA, distancia, 'entrada', dto.foto_url);
+                observaciones_calculadas += ` | IA: ${iaRes}`;
+            } catch (e) {
+                console.warn(`IA Analysis failed: ${e.message}`);
+            }
         }
 
-        // 6. Registrar en turnos_asistencia
+        // 6. Registrar tramo en turnos_asistencia
         const { data: newAsis, error: errAsis } = await supabase.from('turnos_asistencia').insert({
-            turno_id: dto.turno_id || null,
+            turno_id: effectiveTurnoId || null,
             empleado_id: empBasic.id,
             hora_entrada: now.toISOString(),
             observaciones: observaciones_calculadas,
             registrado_por: userId,
             metodo_registro: 'app',
-            estado_asistencia: 'pendiente',
-            foto_entrada: dto.foto_url, // Guardar foto
-            latitud_entrada: dto.latitud,
-            longitud_entrada: dto.longitud
+            estado_asistencia: 'parcial',
+            foto_entrada: dto.foto_url,
+            latitud_entrada: String(dto.latitud),
+            longitud_entrada: String(dto.longitud)
         }).select().single();
 
         if (errAsis) throw errAsis;
 
-        // 7. Insertar en log legacy 'asistencias'
+        // 7. Insertar en log histórico 'asistencias'
         await supabase.from('asistencias').insert({
             empleado_id: empBasic.id,
-            turno_id: dto.turno_id || null,
+            turno_id: effectiveTurnoId || null,
             tipo_marca: 'entrada',
             timestamp: now.toISOString(),
-            latitud_entrada: dto.latitud,
-            longitud_entrada: dto.longitud,
+            latitud_entrada: String(dto.latitud),
+            longitud_entrada: String(dto.longitud),
             registrada_por: userId,
-            evidencia_foto_url: dto.foto_url // Guardar foto en histórico
+            evidencia_foto_url: dto.foto_url
         });
 
-        if (dto.turno_id) {
-            await supabase.from('turnos').update({ estado_turno: 'parcial' }).eq('id', dto.turno_id);
+        if (effectiveTurnoId) {
+            await supabase.from('turnos').update({ estado_turno: 'parcial' }).eq('id', effectiveTurnoId);
+        }
+
+        // 8. Registrar punto inicial de tracking en empleado_ubicaciones
+        const latNum = parseFloat(dto.latitud);
+        const lngNum = parseFloat(dto.longitud);
+        if (!Number.isNaN(latNum) && !Number.isNaN(lngNum)) {
+            this.ubicacionesService.registrar({
+                empleado_id: empBasic.id,
+                usuario_id: userId,
+                latitud: latNum,
+                longitud: lngNum,
+                evento: 'entrada_asistencia',
+                timestamp: Date.now(),
+            } as any).catch((err) => this.logger.warn(`No se pudo registrar punto GPS inicial: ${err?.message}`));
         }
 
         return {
             message: '✅ Entrada registrada con éxito',
             distancia_metros: distancia,
-            asistencia_id: newAsis.id
+            asistencia_id: newAsis.id,
+            turno_id: effectiveTurnoId || null
         };
     }
 
     async marcarAsistenciaSalida(userId: number, dto: RegistrarMiAsistenciaSalidaDto) {
-        dto.foto_url = await this.ensureAsistenciaFotoUrl(dto.foto_url, (dto as any).foto, userId, dto.turno_id, 'salida');
-        console.log(`📥 [AutoservicioService] Intentando registrar SALIDA para usuario ${userId}:`, {
-            turno_id: dto.turno_id,
-            asistencia_id: dto.asistencia_id || (dto as any).id,
-            lat: dto.latitud,
-            lng: dto.longitud,
-            tiene_foto: !!dto.foto_url
-        });
         const supabase = this.supabaseService.getClient();
 
-        // 1. Obtener datos del empleado
-        const { data: empBasic } = await supabase.from('empleados').select('id, nombre_completo, rol, cargo_oficial, sede_id').eq('usuario_id', userId).single();
+        // 1. Obtener datos del empleado y su rol real
+        const { data: empBasic } = await supabase
+            .from('empleados')
+            .select('id, nombre_completo, rol, cargo_oficial, sede_id, usuario:usuario_id(rol)')
+            .eq('usuario_id', userId)
+            .single();
         if (!empBasic) throw new NotFoundException('Empleado no encontrado');
 
-        // 2. Buscar registro de entrada previo
+        const usuarioObj = Array.isArray((empBasic as any).usuario) ? (empBasic as any).usuario[0] : (empBasic as any).usuario;
+        const esTecnico = this.esPersonalTecnico(empBasic, usuarioObj?.rol);
+
+        // 2. Buscar registro de entrada activo
         let asisId = dto.asistencia_id || dto.id;
         let asistencia: any = null;
 
@@ -971,7 +1205,7 @@ export class AutoservicioService {
             asistencia = data;
         }
 
-        if (!asistencia) {
+        if (!asistencia || asistencia.hora_salida) {
             const { data } = await supabase
                 .from('turnos_asistencia')
                 .select('*')
@@ -980,26 +1214,38 @@ export class AutoservicioService {
                 .order('hora_entrada', { ascending: false })
                 .limit(1)
                 .maybeSingle();
-            asistencia = data;
+            if (data) asistencia = data;
         }
 
         if (!asistencia) throw new NotFoundException('No se encontró registro de entrada activo para esta salida');
         if (asistencia.hora_salida) throw new ForbiddenException('La salida ya fue registrada');
 
         asisId = asistencia.id;
+        const targetTurnoId = dto.turno_id || asistencia.turno_id;
+
+        dto.foto_url = await this.ensureAsistenciaFotoUrl(dto.foto_url, (dto as any).foto, userId, targetTurnoId, 'salida');
+        console.log(`📥 [AutoservicioService] Intentando registrar SALIDA para usuario ${userId}:`, {
+            turno_id: targetTurnoId,
+            asistencia_id: asisId,
+            esTecnico,
+            lat: dto.latitud,
+            lng: dto.longitud,
+            tiene_foto: !!dto.foto_url
+        });
 
         // 3. Verificar turno si aplica
         let turno: any = null;
-        const targetTurnoId = dto.turno_id || asistencia.turno_id;
         if (targetTurnoId) {
             const { data: tData } = await supabase.from('turnos').select('*').eq('id', targetTurnoId).maybeSingle();
             turno = tData;
         }
 
+        const esFlexible = esTecnico || String(turno?.tipo_turno || '').toUpperCase() === 'FLEXIBLE';
         const now = getColombiaTime();
-        let obsSalida = 'Salida Normal.';
+        let obsSalida = esFlexible ? 'Salida Flexible.' : 'Salida Normal.';
 
-        if (turno) {
+        // Solo bloquear salidas anticipadas en turnos fijos (nunca en técnicos)
+        if (turno && !esFlexible) {
             const [hFin, mFin, sFin] = (turno.hora_fin || '23:59:59').split(':');
             const turnoFechaFin = new Date(turno.fecha);
             turnoFechaFin.setHours(parseInt(hFin), parseInt(mFin), parseInt(sFin || '0'));
@@ -1014,7 +1260,7 @@ export class AutoservicioService {
             obsSalida = (now.getTime() - turnoFechaFin.getTime()) / (1000 * 60) >= 5 ? 'Salida Tarde.' : 'Salida Normal.';
         }
 
-        // 5. Validar distancia
+        // 4. Validar distancia (1000m solo para puestos fijos)
         let subpuesto: any = null;
         if (turno?.subpuesto_id) {
             const { data } = await supabase.from('subpuestos_trabajo').select('*, puesto:puesto_id(*)').eq('id', turno.subpuesto_id).maybeSingle();
@@ -1032,50 +1278,94 @@ export class AutoservicioService {
         }
 
         const rolNormSalida = (empBasic.rol || empBasic.cargo_oficial || '').toString().toLowerCase();
-        const esMovilSalida = rolNormSalida === 'tecnico' || rolNormSalida === 'técnico' || rolNormSalida.includes('supervisor');
+        const esMovilSalida = esFlexible || rolNormSalida.includes('supervisor');
 
-        if (puesto && distancia > 1000 && !esMovilSalida) throw new ForbiddenException(`Estás demasiado lejos (${Math.round(distancia)}m). Máximo 1000m.`);
-
-        // 6. Observaciones e IA
-        let nuevasObservaciones = (asistencia.observaciones || '') + ' | Salida: ' + obsSalida;
-        if (dto.observaciones) nuevasObservaciones += ` Nota: ${dto.observaciones}`;
-
-        try {
-            const empleadoIA = { nombre: empBasic.nombre_completo };
-            const puestoIA = puesto || { nombre: 'Lugar no especificado' };
-            const iaRes = await analizarAsistenciaIA(this.gemini, empleadoIA, puestoIA, distancia, 'salida');
-            nuevasObservaciones += ` | IA: ${iaRes}`;
-        } catch (e) {
-            console.warn(`IA Analysis failed: ${e.message}`);
+        if (puesto && distancia > 1000 && !esMovilSalida) {
+            throw new ForbiddenException(`Estás demasiado lejos (${Math.round(distancia)}m). Máximo 1000m.`);
         }
 
-        // 7. Actualizar turnos_asistencia
+        // 5. Observaciones y cálculo de duración del tramo
+        let nuevasObservaciones = `${asistencia.observaciones || ''} | Salida: ${obsSalida}`.trim();
+        const notaSalida = (dto.observaciones || (dto as any).observacion || '').toString().trim();
+        if (notaSalida) nuevasObservaciones += ` Nota: ${notaSalida}`;
+
+        if (!esFlexible) {
+            try {
+                const empleadoIA = { nombre: empBasic.nombre_completo };
+                const puestoIA = puesto || { nombre: 'Lugar no especificado' };
+                const iaRes = await analizarAsistenciaIA(this.gemini, empleadoIA, puestoIA, distancia, 'salida');
+                nuevasObservaciones += ` | IA: ${iaRes}`;
+            } catch (e) {
+                console.warn(`IA Analysis failed: ${e.message}`);
+            }
+        }
+
+        let tiempoTotalMinutos: number | undefined;
+        let tiempoTotalHoras: number | undefined;
+        if (asistencia.hora_entrada) {
+            const entradaMs = new Date(String(asistencia.hora_entrada).replace(' ', 'T').replace(/Z?$/, 'Z')).getTime();
+            const diffMin = Math.max(0, Math.round((now.getTime() - entradaMs) / 60000));
+            tiempoTotalMinutos = diffMin;
+            tiempoTotalHoras = Number((diffMin / 60).toFixed(2));
+        }
+
+        // 6. Actualizar turnos_asistencia
         await supabase.from('turnos_asistencia').update({
             hora_salida: now.toISOString(),
             observaciones: nuevasObservaciones,
             estado_asistencia: 'cumplido',
-            foto_salida: dto.foto_url, // Guardar foto
-            latitud_salida: dto.latitud,
-            longitud_salida: dto.longitud
+            foto_salida: dto.foto_url || asistencia.foto_salida,
+            latitud_salida: String(dto.latitud),
+            longitud_salida: String(dto.longitud),
+            ...(tiempoTotalMinutos !== undefined ? { tiempo_total_minutos: tiempoTotalMinutos, tiempo_total_horas: tiempoTotalHoras } : {})
         }).eq('id', asisId);
 
-        // 8. Log legacy
+        // 7. Log histórico
         await supabase.from('asistencias').insert({
             empleado_id: empBasic.id,
             turno_id: targetTurnoId || null,
             tipo_marca: 'salida',
             timestamp: now.toISOString(),
-            latitud_salida: dto.latitud,
-            longitud_salida: dto.longitud,
+            latitud_salida: String(dto.latitud),
+            longitud_salida: String(dto.longitud),
             registrada_por: userId,
-            evidencia_foto_url: dto.foto_url // Guardar foto en histórico
+            evidencia_foto_url: dto.foto_url
         });
 
         if (targetTurnoId) {
-            await supabase.from('turnos').update({ estado_turno: 'cumplido' }).eq('id', targetTurnoId);
+            const { data: tramosTurno } = await supabase
+                .from('turnos_asistencia')
+                .select('tiempo_total_horas')
+                .eq('turno_id', targetTurnoId);
+            const sumaHoras = (tramosTurno || []).reduce((acc, row) => acc + Number(row.tiempo_total_horas || 0), 0);
+            await supabase
+                .from('turnos')
+                .update({
+                    estado_turno: 'cumplido',
+                    horas_reportadas: Number(sumaHoras.toFixed(2))
+                })
+                .eq('id', targetTurnoId);
         }
 
-        return { message: '✅ Salida registrada con éxito.' };
+        // 8. Registrar punto final del tramo en empleado_ubicaciones
+        const latNum = parseFloat(dto.latitud);
+        const lngNum = parseFloat(dto.longitud);
+        if (!Number.isNaN(latNum) && !Number.isNaN(lngNum)) {
+            this.ubicacionesService.registrar({
+                empleado_id: empBasic.id,
+                usuario_id: userId,
+                latitud: latNum,
+                longitud: lngNum,
+                evento: 'salida_asistencia',
+                timestamp: Date.now(),
+            } as any).catch((err) => this.logger.warn(`No se pudo registrar punto GPS salida: ${err?.message}`));
+        }
+
+        return {
+            message: '✅ Salida registrada con éxito.',
+            tiempo_total_minutos: tiempoTotalMinutos,
+            tiempo_total_horas: tiempoTotalHoras
+        };
     }
 
     // ------------------------------------------------------------------
@@ -1107,7 +1397,7 @@ export class AutoservicioService {
             velocidad: dto.velocidad,
             bateria: dto.bateria,
             timestamp: Date.now(),
-            evento: 'tracking'
+            evento: dto.evento || 'tracking'
         });
     }
 
@@ -1361,7 +1651,7 @@ export class AutoservicioService {
         return { ...data, signed_url: signedUrl };
     }
 
-    private async ensureAsistenciaFotoUrl(fotoUrl: string | undefined, fotoBase64: string | undefined, userId: number, turnoId: number, tipo: 'entrada' | 'salida') {
+    private async ensureAsistenciaFotoUrl(fotoUrl: string | undefined, fotoBase64: string | undefined, userId: number, turnoId: number | undefined, tipo: 'entrada' | 'salida') {
         if (fotoUrl) return fotoUrl;
         if (!fotoBase64) return undefined;
 
@@ -1375,7 +1665,8 @@ export class AutoservicioService {
 
         const empleado = await this.getEmpleadoByUserId(userId);
         const bucket = 'asistencias-fotos';
-        const path = `${empleado.id}/${turnoId}/${tipo}_${Date.now()}.${extension}`;
+        const folderTurno = turnoId && turnoId > 0 ? String(turnoId) : 'flexible';
+        const path = `${empleado.id}/${folderTurno}/${tipo}_${Date.now()}.${extension}`;
         await this.supabaseService.uploadFile(bucket, path, buffer, mimeType);
 
         const supabase = this.supabaseService.getSupabaseAdminClient();

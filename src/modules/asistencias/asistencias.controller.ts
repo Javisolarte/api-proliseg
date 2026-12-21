@@ -408,8 +408,15 @@ export class AsistenciasController {
 
   @Get("empleado/:id/tracking-hoy")
   @RequirePermissions("asistencias.read")
-  @ApiOperation({ summary: "Obtener recorrido GPS del empleado para el turno actual" })
-  async getTrackingHoy(@Param("id", ParseIntPipe) id: number) {
-    return this.asistenciasService.getTrackingHoy(id);
+  @ApiOperation({ summary: "Obtener recorrido GPS del empleado para el día o asistencia seleccionada" })
+  @ApiQuery({ name: "fecha", required: false, type: String, description: "Fecha YYYY-MM-DD (opcional)" })
+  @ApiQuery({ name: "asistencia_id", required: false, type: Number, description: "ID de asistencia específica (opcional)" })
+  async getTrackingHoy(
+    @Param("id", ParseIntPipe) id: number,
+    @Query("fecha") fecha?: string,
+    @Query("asistencia_id") asistencia_id?: string
+  ) {
+    const parsedAsisId = asistencia_id ? parseInt(asistencia_id, 10) : undefined;
+    return this.asistenciasService.getTrackingHoy(id, fecha, Number.isNaN(parsedAsisId) ? undefined : parsedAsisId);
   }
 }
