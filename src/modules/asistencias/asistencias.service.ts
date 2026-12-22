@@ -715,48 +715,76 @@ export class AsistenciasService {
   // ============================================================
   // ðŸ¢ OBTENER PUESTOS CON ASISTENCIA
   // ============================================================
+  private esPuestoFlexible(puesto: any, tipoTurno?: string): boolean {
+    if (String(tipoTurno || '').toUpperCase() === 'FLEXIBLE') return true;
+    const codigo = String(puesto?.codigo_puesto || '').trim().toUpperCase();
+    const nombre = String(puesto?.nombre || '').trim();
+    return codigo === 'OP-TEC' || /OPERACIONES\s+T[EÉ]CNICAS/i.test(nombre);
+  }
+
   async getPuestosConAsistencia() {
     const db = this.supabase.getClient();
+    const hoyColombia = getColombiaTime().toISOString().split('T')[0];
 
-    // Consultamos puestos que tengan al menos un turno con asistencia
-    // Nota: Usamos una subconsulta o un join para filtrar puestos. 
-    // Para simplificar, obtenemos todos los puestos y adjuntamos un conteo de asistencias recientes.
-    const { data: puestos, error } = await db
-      .from('puestos')
+    const { data: puestos, error: pErr } = await db
+      .from('puestos_trabajo')
+      .select('id, nombre, direccion, ciudad, codigo_puesto')
+      .is('deleted_at', null)
+      .order('nombre', { ascending: true });
+
+    if (pErr) throw new BadRequestException(pErr.message);
+
+    // Consultar directamente turnos_asistencia con su turno/puesto (evita la tabla inexistente 'puestos' y límites de 1000 turnos)
+    const { data: registros, error: rErr } = await db
+      .from('turnos_asistencia')
       .select(`
         id,
-        nombre,
-        direccion,
-        ciudad,
-        subpuestos:subpuestos_trabajo (
-          id,
-          nombre,
-          turnos:turnos (
-            id,
-            asistencias:turnos_asistencia (id)
+        hora_entrada,
+        hora_salida,
+        turno:turno_id (
+          puesto_id,
+          subpuesto:subpuesto_id (
+            puesto_id
           )
         )
       `);
 
-    if (error) throw new BadRequestException(error.message);
+    if (rErr) throw new BadRequestException(rErr.message);
 
-    // Procesar para devolver una lista limpia con conteos
-    return puestos.map(p => {
-      let totalAsistencias = 0;
-      p.subpuestos.forEach(s => {
-        s.turnos.forEach(t => {
-          totalAsistencias += t.asistencias.length;
-        });
-      });
+    const conteos = new Map<number, { total: number; hoy: number; enSitioHoy: number }>();
+    for (const reg of registros || []) {
+      const turno = Array.isArray((reg as any).turno) ? (reg as any).turno[0] : (reg as any).turno;
+      const sub = turno ? (Array.isArray(turno.subpuesto) ? turno.subpuesto[0] : turno.subpuesto) : null;
+      const puestoId = Number(turno?.puesto_id || sub?.puesto_id || 0);
+      if (!puestoId) continue;
 
-      return {
-        id: p.id,
-        nombre: p.nombre,
-        direccion: p.direccion,
-        ciudad: p.ciudad,
-        total_asistencias: totalAsistencias
-      };
-    }).filter(p => p.total_asistencias > 0);
+      const current = conteos.get(puestoId) || { total: 0, hoy: 0, enSitioHoy: 0 };
+      current.total += 1;
+      const fechaEnt = String((reg as any).hora_entrada || '').slice(0, 10);
+      if (fechaEnt === hoyColombia) {
+        current.hoy += 1;
+        if (!(reg as any).hora_salida) {
+          current.enSitioHoy += 1;
+        }
+      }
+      conteos.set(puestoId, current);
+    }
+
+    return (puestos || [])
+      .map((p: any) => {
+        const stats = conteos.get(Number(p.id)) || { total: 0, hoy: 0, enSitioHoy: 0 };
+        return {
+          id: p.id,
+          nombre: p.nombre,
+          direccion: p.direccion,
+          ciudad: p.ciudad,
+          codigo_puesto: p.codigo_puesto,
+          total_asistencias: stats.total,
+          registros_hoy: stats.hoy,
+          en_sitio_hoy: stats.enSitioHoy,
+        };
+      })
+      .filter((p: any) => p.total_asistencias > 0);
   }
 
   // ============================================================
@@ -765,9 +793,15 @@ export class AsistenciasService {
   async getAsistenciasByPuesto(puesto_id: number, fecha_inicio?: string, fecha_fin?: string) {
     const db = this.supabase.getClient();
 
+    const { data: puestoInfo } = await db
+      .from('puestos_trabajo')
+      .select('id, nombre, codigo_puesto')
+      .eq('id', puesto_id)
+      .maybeSingle();
+
     const { data: subpuestos, error: subpuestosError } = await db
       .from('subpuestos_trabajo')
-      .select('id, nombre, puesto:puesto_id(id, nombre)')
+      .select('id, nombre, puesto:puesto_id(id, nombre, codigo_puesto)')
       .eq('puesto_id', puesto_id);
     if (subpuestosError) throw new BadRequestException(subpuestosError.message);
 
@@ -793,8 +827,8 @@ export class AsistenciasService {
       .from('turnos_asistencia')
       .select('*, empleado:empleado_id(id,nombre_completo,cedula)')
       .in('turno_id', turnoIds);
-    if (fecha_inicio) query = query.gte('hora_entrada', fecha_inicio);
-    if (fecha_fin) query = query.lte('hora_entrada', fecha_fin);
+    if (fecha_inicio) query = query.gte('hora_entrada', fecha_inicio.length === 10 ? `${fecha_inicio}T00:00:00` : fecha_inicio);
+    if (fecha_fin) query = query.lte('hora_entrada', fecha_fin.length === 10 ? `${fecha_fin}T23:59:59` : fecha_fin);
 
     const { data, error } = await query.order('hora_entrada', { ascending: false });
     if (error) throw new BadRequestException(error.message);
@@ -803,8 +837,8 @@ export class AsistenciasService {
       .from('asistencias')
       .select('*, empleado:empleado_id(id,nombre_completo,cedula)')
       .in('turno_id', turnoIds);
-    if (fecha_inicio) legacyQuery = legacyQuery.gte('timestamp', fecha_inicio);
-    if (fecha_fin) legacyQuery = legacyQuery.lte('timestamp', fecha_fin);
+    if (fecha_inicio) legacyQuery = legacyQuery.gte('timestamp', fecha_inicio.length === 10 ? `${fecha_inicio}T00:00:00` : fecha_inicio);
+    if (fecha_fin) legacyQuery = legacyQuery.lte('timestamp', fecha_fin.length === 10 ? `${fecha_fin}T23:59:59` : fecha_fin);
     const { data: legacy } = await legacyQuery.order('timestamp', { ascending: false });
 
     const principales = new Set((data || []).map((a: any) => `${a.turno_id}:${a.empleado_id}`));
@@ -846,7 +880,10 @@ export class AsistenciasService {
     return todosRegistros.map((asis: any) => {
       const turno = turnosMap.get(asis.turno_id) as any;
       const subpuesto = turno ? subpuestosMap.get(turno.subpuesto_id) : null;
-      const esFlexible = String(turno?.tipo_turno || '').toUpperCase() === 'FLEXIBLE';
+      const puestoDelRegistro = subpuesto?.puesto
+        ? (Array.isArray(subpuesto.puesto) ? subpuesto.puesto[0] : subpuesto.puesto)
+        : puestoInfo;
+      const esFlexible = this.esPuestoFlexible(puestoDelRegistro, turno?.tipo_turno);
       const grupoTramos = tramosPorTurno.get(`${asis.turno_id}:${asis.empleado_id}`) || [];
       const indiceTramo = grupoTramos.findIndex((x) => x.id === asis.id) + 1;
 
@@ -897,10 +934,11 @@ export class AsistenciasService {
         tipo_turno,
         estado_turno,
         empleado:empleado_id (id, nombre_completo),
+        puesto:puesto_id (id, nombre, codigo_puesto),
         subpuesto:subpuesto_id (
           id,
           nombre,
-          puesto:puesto_id (id, nombre)
+          puesto:puesto_id (id, nombre, codigo_puesto)
         ),
         asistencia:turnos_asistencia (
           id,
@@ -932,7 +970,11 @@ export class AsistenciasService {
         const tramoActivo = tramos.find((a: any) => !a.hora_salida);
         const ultimoTramo = tramos.length > 0 ? tramos[tramos.length - 1] : null;
         const asistenciaRef = tramoActivo || ultimoTramo;
-        const esFlexible = String((t as any).tipo_turno || '').toUpperCase() === 'FLEXIBLE';
+        const empleado = Array.isArray(t.empleado) ? t.empleado[0] : t.empleado;
+        const subpuesto = Array.isArray(t.subpuesto) ? t.subpuesto[0] : t.subpuesto;
+        const puestoDirecto = Array.isArray((t as any).puesto) ? (t as any).puesto[0] : (t as any).puesto;
+        const subpuestoPuesto = (Array.isArray(subpuesto?.puesto) ? subpuesto.puesto[0] : subpuesto?.puesto) || puestoDirecto;
+        const esFlexible = this.esPuestoFlexible(subpuestoPuesto, (t as any).tipo_turno);
 
         let status = 'pendiente';
 
@@ -962,10 +1004,6 @@ export class AsistenciasService {
             resumen.pendientes_iniciar++;
           }
         }
-
-        const empleado = Array.isArray(t.empleado) ? t.empleado[0] : t.empleado;
-        const subpuesto = Array.isArray(t.subpuesto) ? t.subpuesto[0] : t.subpuesto;
-        const subpuestoPuesto = Array.isArray(subpuesto?.puesto) ? subpuesto.puesto[0] : subpuesto?.puesto;
 
         if (status === 'ausente') {
           resumen.novedades.push({

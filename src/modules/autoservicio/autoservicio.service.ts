@@ -819,40 +819,28 @@ export class AutoservicioService {
             .some((r) => /tecnic|técnic/i.test(String(r || '')));
     }
 
+    private esPuestoOperacionesTecnicas(puesto: any): boolean {
+        const codigo = String(puesto?.codigo_puesto || '').trim().toUpperCase();
+        const nombre = String(puesto?.nombre || '').trim();
+        return codigo === 'OP-TEC' || /OPERACIONES\s+T[EÉ]CNICAS/i.test(nombre);
+    }
+
     /**
-     * Asegura que exista el puesto operativo "OPERACIONES TÉCNICAS" (y su subpuesto)
-     * y retorna o crea automáticamente el turno flexible del día para el técnico,
-     * permitiendo múltiples tramos de entrada/salida visibles en Centro de Asistencias.
+     * Busca o aprovisiona el puesto operativo "OPERACIONES TÉCNICAS" y su subpuesto base.
      */
-    private async asegurarTurnoFlexibleTecnico(empleadoId: number, fechaColombia: string) {
+    private async obtenerPuestoOperacionesTecnicas(fechaColombia: string) {
         const supabase = this.supabaseService.getClient();
 
-        // 1. Si el técnico ya tiene un turno creado hoy (manual o automático), reutilizarlo
-        const { data: turnoHoy } = await supabase
-            .from('turnos')
-            .select('id, puesto_id, subpuesto_id, empleado_id, fecha, hora_inicio, hora_fin, tipo_turno, estado_turno')
-            .eq('empleado_id', empleadoId)
-            .eq('fecha', fechaColombia)
-            .order('id', { ascending: true })
-            .limit(1)
-            .maybeSingle();
-
-        if (turnoHoy) {
-            return turnoHoy;
-        }
-
-        // 2. Buscar puesto "OPERACIONES TÉCNICAS"
         let { data: puesto } = await supabase
             .from('puestos_trabajo')
-            .select('id, nombre, contrato_id')
-            .or('nombre.ilike.%OPERACIONES TÉCNICAS%,nombre.ilike.%OPERACIONES TECNICAS%')
+            .select('id, nombre, codigo_puesto, contrato_id')
+            .or('codigo_puesto.eq.OP-TEC,nombre.ilike.%OPERACIONES TÉCNICAS%,nombre.ilike.%OPERACIONES TECNICAS%')
             .is('deleted_at', null)
             .eq('activo', true)
             .order('id', { ascending: true })
             .limit(1)
             .maybeSingle();
 
-        // 3. Auto-provisionar el puesto una única vez si aún no existe en BD
         if (!puesto) {
             let { data: cliente } = await supabase
                 .from('clientes')
@@ -910,14 +898,13 @@ export class AutoservicioService {
                     activo: true,
                     codigo_puesto: 'OP-TEC'
                 })
-                .select('id, nombre, contrato_id')
+                .select('id, nombre, codigo_puesto, contrato_id')
                 .single();
 
             if (errPuesto) throw new BadRequestException(`No se pudo preparar puesto técnico: ${errPuesto.message}`);
             puesto = nuevoPuesto;
         }
 
-        // 4. Resolver o crear subpuesto "Técnicos en Campo"
         let { data: subpuesto } = await supabase
             .from('subpuestos_trabajo')
             .select('id, nombre')
@@ -950,13 +937,43 @@ export class AutoservicioService {
                 .eq('id', subpuesto.id);
         }
 
-        // 5. Crear turno flexible del día para el técnico
+        return { puesto: puesto!, subpuesto: subpuesto! };
+    }
+
+    /**
+     * Asegura que exista el puesto operativo "OPERACIONES TÉCNICAS" (y su subpuesto)
+     * y retorna o crea automáticamente el turno del día para el técnico dentro de ESE puesto,
+     * evitando reutilizar turnos antiguos de "PUESTO GENERICO".
+     */
+    private async asegurarTurnoFlexibleTecnico(empleadoId: number, fechaColombia: string) {
+        const supabase = this.supabaseService.getClient();
+
+        // 1. Resolver siempre primero el puesto operativo "OPERACIONES TÉCNICAS"
+        const { puesto, subpuesto } = await this.obtenerPuestoOperacionesTecnicas(fechaColombia);
+
+        // 2. Buscar si el técnico ya tiene turno hoy DENTRO de "OPERACIONES TÉCNICAS"
+        const { data: turnosHoyOpTec } = await supabase
+            .from('turnos')
+            .select('id, puesto_id, subpuesto_id, empleado_id, fecha, hora_inicio, hora_fin, tipo_turno, estado_turno')
+            .eq('empleado_id', empleadoId)
+            .eq('fecha', fechaColombia)
+            .eq('puesto_id', puesto.id)
+            .order('id', { ascending: true });
+
+        if (turnosHoyOpTec && turnosHoyOpTec.length > 0) {
+            const operativo = turnosHoyOpTec.find(
+                (t) => t.hora_inicio !== null && String(t.tipo_turno || '').toUpperCase() !== 'DESCANSO'
+            );
+            return operativo || turnosHoyOpTec[0];
+        }
+
+        // 3. Crear turno flexible del día para el técnico en OPERACIONES TÉCNICAS
         const { data: nuevoTurno, error: errTurno } = await supabase
             .from('turnos')
             .insert({
                 empleado_id: empleadoId,
-                puesto_id: puesto!.id,
-                subpuesto_id: subpuesto!.id,
+                puesto_id: puesto.id,
+                subpuesto_id: subpuesto.id,
                 fecha: fechaColombia,
                 hora_inicio: '07:00:00',
                 hora_fin: '18:00:00',
@@ -1020,18 +1037,22 @@ export class AutoservicioService {
             }
         }
 
-        // 3. Resolver turno del empleado (o auto-vincular turno flexible diario en OPERACIONES TÉCNICAS)
+        // 3. Resolver turno del empleado (para técnicos siempre priorizar OPERACIONES TÉCNICAS y jamás caer en PUESTO GENERICO)
         let turno: any = null;
         if (dto.turno_id && dto.turno_id > 0) {
             const { data: tData } = await supabase
                 .from('turnos')
-                .select('id, puesto_id, subpuesto_id, empleado_id, fecha, hora_inicio, hora_fin, tipo_turno')
+                .select('id, puesto_id, subpuesto_id, empleado_id, fecha, hora_inicio, hora_fin, tipo_turno, puesto:puesto_id(id, nombre, codigo_puesto)')
                 .eq('id', dto.turno_id)
                 .maybeSingle();
 
             if (tData) {
                 if (tData.empleado_id !== empBasic.id) throw new ForbiddenException('Este turno no te pertenece');
-                if (!esTecnico || String(tData.fecha || '').slice(0, 10) === hoyColombia) {
+                const puestoTurno = Array.isArray((tData as any).puesto) ? (tData as any).puesto[0] : (tData as any).puesto;
+                const esHoy = String(tData.fecha || '').slice(0, 10) === hoyColombia;
+                if (!esTecnico) {
+                    turno = tData;
+                } else if (esHoy && this.esPuestoOperacionesTecnicas(puestoTurno)) {
                     turno = tData;
                 }
             }
