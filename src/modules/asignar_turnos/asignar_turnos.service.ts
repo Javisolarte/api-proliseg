@@ -115,6 +115,7 @@ export class AsignarTurnosService {
     subpuestoId: number,
     fechaBaseMes: Date, // Día 1 del mes a generar
     detalles: DetalleTurno[], // Array ordenado de detalles del ciclo
+    configuracionId?: number,
   ): Promise<number | null> {
     const supabase = this.supabaseService.getClient();
     const cicloLength = detalles.length;
@@ -126,18 +127,22 @@ export class AsignarTurnosService {
     const ultimoDiaMesAnt = new Date(fechaBaseMes.getFullYear(), fechaBaseMes.getMonth(), 0);
     const ultimoDiaMesAntStr = this.formatDateLocal(ultimoDiaMesAnt);
 
-    // Buscar los últimos turnos del mes anterior
-    // Pedimos más que cicloLength por si hay días sin turnos o duplicados
-    const { data: turnosRaw, error } = await supabase
+    // Buscar los últimos turnos del mes anterior (solo de la misma configuración para no mezclar ciclos distintos)
+    let query = supabase
       .from('turnos')
       .select('fecha, tipo_turno, orden_en_ciclo')
       .eq('empleado_id', empleadoId)
-      // Buscamos en el subpuesto, pero si no hay, buscamos en el puesto_id (opcional)
       .eq('subpuesto_id', subpuestoId)
       .gte('fecha', primerDiaMesAnt)
       .lte('fecha', ultimoDiaMesAntStr)
       .order('fecha', { ascending: false })
       .limit(cicloLength * 2);
+
+    if (configuracionId) {
+      query = query.eq('configuracion_id', configuracionId);
+    }
+
+    const { data: turnosRaw, error } = await query;
 
     if (error || !turnosRaw || turnosRaw.length === 0) {
       return null;
@@ -272,7 +277,12 @@ export class AsignarTurnosService {
    * @param empleadosManual (Opcional) Lista explícita de empleados para usar (ignora DB)
    * @param fillFromMonthStart (Opcional, default true) Si true, inserta desde el día 1. Si false, inserta solo desde fecha_inicio.
    */
-  async asignarTurnos(dto: AsignarTurnosDto, empleadosManual?: Empleado[], fillFromMonthStart: boolean = true) {
+  async asignarTurnos(
+    dto: AsignarTurnosDto,
+    empleadosManual?: Empleado[],
+    fillFromMonthStart: boolean = true,
+    usarHistorialPrevio: boolean = true,
+  ) {
     const supabase = this.supabaseService.getClient();
     const { subpuesto_id, fecha_inicio, asignado_por } = dto;
 
@@ -496,17 +506,19 @@ export class AsignarTurnosService {
       // Mapa para rastrear huecos por día: { "[fecha]_[plaza]": { horaInc, horaFin, tipo, orden } }
       const huecosPorDia = new Map<string, any>();
 
-      // 🔍 PRE-CALCULAR offsets desde historial real del mes anterior para TODOS los titulares
+      // 🔍 PRE-CALCULAR offsets desde historial real del mes anterior (solo si usarHistorialPrevio = true)
       const offsetsDesdeHistorial = new Map<number, number>();
-      for (const empRaw of titulares) {
-        const offsetHistorial = await this.detectarFaseDesdeHistorial(
-          empRaw.empleado_id, subpuesto_id, fechaBase, detalles
-        );
-        if (offsetHistorial !== null) {
-          offsetsDesdeHistorial.set(empRaw.empleado_id, offsetHistorial);
+      if (usarHistorialPrevio) {
+        for (const empRaw of titulares) {
+          const offsetHistorial = await this.detectarFaseDesdeHistorial(
+            empRaw.empleado_id, subpuesto_id, fechaBase, detalles, subpuesto.configuracion_id
+          );
+          if (offsetHistorial !== null) {
+            offsetsDesdeHistorial.set(empRaw.empleado_id, offsetHistorial);
+          }
         }
       }
-      
+
       if (offsetsDesdeHistorial.size > 0) {
         this.logger.log(`✅ Offsets detectados desde historial para ${offsetsDesdeHistorial.size}/${titulares.length} titulares`);
       }
@@ -514,10 +526,8 @@ export class AsignarTurnosService {
       // 2. Generar turnos para TITULARES
       const targetYearMonth = year * 12 + (month - 1);
 
-      titulares.forEach((empRaw, index) => {
-        const empleado = empRaw.empleado;
-        let offsetPersonalizado: number | null = null;
-
+      // Precalcular fases y evitar colisiones causadas por historial viejo cuando hay reasignaciones/nuevos titulares
+      const offsetsCalculados = titulares.map((empRaw, index) => {
         const faseManual = (empRaw.fase_inicial !== null && empRaw.fase_inicial !== undefined)
           ? parseInt(empRaw.fase_inicial.toString(), 10)
           : null;
@@ -528,31 +538,54 @@ export class AsignarTurnosService {
         const [y, mon, anchorDay] = anchorDateStr.split('-').map(Number);
         const anchorYearMonth = y * 12 + (mon - 1);
 
-        // Si el administrador configuró explícitamente fase_inicial con inicio en este mes (o posterior),
-        // debe prevalecer sobre el historial del mes anterior (ej. reajuste manual del equipo en el puesto).
-        const usarFaseManualExplicita = tieneFaseManual && anchorYearMonth >= targetYearMonth;
+        const faseIni = tieneFaseManual
+          ? faseManual!
+          : this.obtenerFaseAutomatica(index, detalles, guardasActivos);
 
-        // 🎯 PRIORIDAD 1: Usar offset detectado desde historial real del mes anterior (si no hay fase manual explícita para este mes)
-        const offsetHistorial = usarFaseManualExplicita ? undefined : offsetsDesdeHistorial.get(empRaw.empleado_id);
-        
-        if (offsetHistorial !== undefined) {
-          offsetPersonalizado = offsetHistorial;
+        const anchorDate = new Date(y, mon - 1, anchorDay);
+        anchorDate.setHours(0, 0, 0, 0);
+        const diffTime = fechaBase.getTime() - anchorDate.getTime();
+        const diffDays = Math.floor(diffTime / (1000 * 60 * 60 * 24));
+        const offsetPorAncla = ((faseIni + diffDays) % cicloLength + cicloLength) % cicloLength;
+
+        const usarFaseManualExplicita = tieneFaseManual && anchorYearMonth >= targetYearMonth;
+        const offsetHistorial = (usarHistorialPrevio && !usarFaseManualExplicita)
+          ? offsetsDesdeHistorial.get(empRaw.empleado_id)
+          : undefined;
+
+        return {
+          offsetHistorial,
+          offsetPorAncla,
+          usarFaseManualExplicita,
+          anchorDateStr,
+          faseIni,
+        };
+      });
+
+      // Si usar historial genera colisión entre titulares en el mismo ciclo (ej. un guarda nuevo y otro con historial previo),
+      // descartar el historial para todo el equipo y usar las fases configuradas/automáticas limpias.
+      const offsetsFinalesSiHistorial = offsetsCalculados.map(c =>
+        c.offsetHistorial !== undefined ? c.offsetHistorial : c.offsetPorAncla
+      );
+      const hayColisionHistorial = offsetsCalculados.some(c => c.offsetHistorial !== undefined) &&
+        new Set(offsetsFinalesSiHistorial).size < Math.min(titulares.length, cicloLength) &&
+        new Set(offsetsCalculados.map(c => c.offsetPorAncla)).size > new Set(offsetsFinalesSiHistorial).size;
+
+      if (hayColisionHistorial) {
+        this.logger.warn(`⚠️ Colisión detectada al mezclar historial previo con fases nuevas en subpuesto ${subpuesto_id}. Usando ancla/fase limpia para evitar turnos duplicados.`);
+      }
+
+      titulares.forEach((empRaw, index) => {
+        const empleado = empRaw.empleado;
+        const calc = offsetsCalculados[index];
+        let offsetPersonalizado: number;
+
+        if (!hayColisionHistorial && calc.offsetHistorial !== undefined) {
+          offsetPersonalizado = calc.offsetHistorial;
           this.logger.log(`👤 TITULAR: ${empleado.nombre_completo} -> OFFSET DESDE HISTORIAL: ${offsetPersonalizado} (continuidad garantizada)`);
         } else {
-          // 🔄 FALLBACK / FASE EXPLÍCITA: Usar ancla + fase_inicial
-          const faseIni = tieneFaseManual
-            ? faseManual!
-            : this.obtenerFaseAutomatica(index, detalles, guardasActivos);
-
-          const anchorDate = new Date(y, mon - 1, anchorDay);
-          anchorDate.setHours(0, 0, 0, 0);
-          
-          const diffTime = fechaBase.getTime() - anchorDate.getTime();
-          const diffDays = Math.floor(diffTime / (1000 * 60 * 60 * 24));
-          
-          offsetPersonalizado = ((faseIni + diffDays) % cicloLength + cicloLength) % cicloLength;
-          
-          this.logger.log(`👤 TITULAR: ${empleado.nombre_completo} -> ANCLA: ${anchorDateStr} -> FASE: ${faseIni} -> OFFSET MES: ${offsetPersonalizado} (${usarFaseManualExplicita ? 'fase manual explícita' : 'sin historial previo'})`);
+          offsetPersonalizado = calc.offsetPorAncla;
+          this.logger.log(`👤 TITULAR: ${empleado.nombre_completo} -> ANCLA: ${calc.anchorDateStr} -> FASE: ${calc.faseIni} -> OFFSET MES: ${offsetPersonalizado} (${calc.usarFaseManualExplicita ? 'fase manual explícita' : 'cálculo por ancla/ciclo'})`);
         }
 
         const offsetInicial = offsetPersonalizado;
@@ -1330,7 +1363,7 @@ export class AsignarTurnosService {
           subpuesto_id,
           fecha_inicio: fechaIteracion,
           asignado_por: userId
-        }, undefined, shouldFillMonth);
+        }, undefined, shouldFillMonth, false); // Al regenerar manualmente, ignorar historial viejo para no arrastrar ciclos dañados
 
         totalGenerados += resultadoGeneracion.total_turnos;
         detallesGeneracion.push({
