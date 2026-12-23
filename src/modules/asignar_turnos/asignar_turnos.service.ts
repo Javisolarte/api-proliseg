@@ -97,6 +97,14 @@ export class AsignarTurnosService {
     return fases[indexTitular % fases.length] % cicloLength;
   }
 
+  /** YYYY-MM-DD en fecha local sin desfase UTC */
+  private formatDateLocal(date: Date): string {
+    const y = date.getFullYear();
+    const m = String(date.getMonth() + 1).padStart(2, '0');
+    const d = String(date.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+
   /**
    * 🔍 Detectar la fase correcta del ciclo leyendo el último turno REAL del mes anterior.
    * Garantiza continuidad perfecta entre meses sin depender de metadatos almacenados.
@@ -116,7 +124,7 @@ export class AsignarTurnosService {
     mesAnterior.setMonth(mesAnterior.getMonth() - 1);
     const primerDiaMesAnt = `${mesAnterior.getFullYear()}-${String(mesAnterior.getMonth() + 1).padStart(2, '0')}-01`;
     const ultimoDiaMesAnt = new Date(fechaBaseMes.getFullYear(), fechaBaseMes.getMonth(), 0);
-    const ultimoDiaMesAntStr = ultimoDiaMesAnt.toISOString().split('T')[0];
+    const ultimoDiaMesAntStr = this.formatDateLocal(ultimoDiaMesAnt);
 
     // Buscar los últimos turnos del mes anterior
     // Pedimos más que cicloLength por si hay días sin turnos o duplicados
@@ -438,10 +446,8 @@ export class AsignarTurnosService {
     const ultimoDiaMes = new Date(year, month, 0);
     const numeroDeDiasAGenerar = ultimoDiaMes.getDate();
 
-    // Fecha desde donde queremos INSERTAR realmente
-    const fechaInicioInsert = new Date(fecha_inicio);
-    // Asegurar que comparamos solo fechas sin hora
-    fechaInicioInsert.setHours(0, 0, 0, 0);
+    // Fecha desde donde queremos INSERTAR realmente (parseo local sin desfase UTC)
+    const fechaInicioInsert = new Date(year, month - 1, day, 0, 0, 0, 0);
 
     const festivos = await this.obtenerFestivos(fechaBase, ultimoDiaMes);
     const tipoProyeccion = subpuesto.configuracion?.tipo_proyeccion || 'ciclico';
@@ -506,30 +512,39 @@ export class AsignarTurnosService {
       }
 
       // 2. Generar turnos para TITULARES
+      const targetYearMonth = year * 12 + (month - 1);
+
       titulares.forEach((empRaw, index) => {
         const empleado = empRaw.empleado;
         let offsetPersonalizado: number | null = null;
 
-        // 🎯 PRIORIDAD 1: Usar offset detectado desde historial real del mes anterior
-        const offsetHistorial = offsetsDesdeHistorial.get(empRaw.empleado_id);
+        const faseManual = (empRaw.fase_inicial !== null && empRaw.fase_inicial !== undefined)
+          ? parseInt(empRaw.fase_inicial.toString(), 10)
+          : null;
+        const tieneFaseManual = typeof faseManual === 'number' && Number.isFinite(faseManual);
+
+        const anchorDateStr = empRaw.fecha_inicio_patron ||
+                             (empRaw.created_at ? empRaw.created_at.split('T')[0].substring(0, 8) + '01' : '2026-03-01');
+        const [y, mon, anchorDay] = anchorDateStr.split('-').map(Number);
+        const anchorYearMonth = y * 12 + (mon - 1);
+
+        // Si el administrador configuró explícitamente fase_inicial con inicio en este mes (o posterior),
+        // debe prevalecer sobre el historial del mes anterior (ej. reajuste manual del equipo en el puesto).
+        const usarFaseManualExplicita = tieneFaseManual && anchorYearMonth >= targetYearMonth;
+
+        // 🎯 PRIORIDAD 1: Usar offset detectado desde historial real del mes anterior (si no hay fase manual explícita para este mes)
+        const offsetHistorial = usarFaseManualExplicita ? undefined : offsetsDesdeHistorial.get(empRaw.empleado_id);
         
         if (offsetHistorial !== undefined) {
           offsetPersonalizado = offsetHistorial;
           this.logger.log(`👤 TITULAR: ${empleado.nombre_completo} -> OFFSET DESDE HISTORIAL: ${offsetPersonalizado} (continuidad garantizada)`);
         } else {
-          // 🔄 FALLBACK: Usar ancla + fase_inicial (para empleados nuevos sin historial)
-          const faseManual = (empRaw.fase_inicial !== null && empRaw.fase_inicial !== undefined)
-            ? parseInt(empRaw.fase_inicial.toString(), 10)
-            : null;
-          const faseIni = typeof faseManual === 'number' && Number.isFinite(faseManual)
-            ? faseManual
+          // 🔄 FALLBACK / FASE EXPLÍCITA: Usar ancla + fase_inicial
+          const faseIni = tieneFaseManual
+            ? faseManual!
             : this.obtenerFaseAutomatica(index, detalles, guardasActivos);
 
-          const anchorDateStr = empRaw.fecha_inicio_patron || 
-                               (empRaw.created_at ? empRaw.created_at.split('T')[0].substring(0, 8) + '01' : '2026-03-01');
-          
-          const [y, mon, day] = anchorDateStr.split('-').map(Number);
-          const anchorDate = new Date(y, mon - 1, day);
+          const anchorDate = new Date(y, mon - 1, anchorDay);
           anchorDate.setHours(0, 0, 0, 0);
           
           const diffTime = fechaBase.getTime() - anchorDate.getTime();
@@ -537,7 +552,7 @@ export class AsignarTurnosService {
           
           offsetPersonalizado = ((faseIni + diffDays) % cicloLength + cicloLength) % cicloLength;
           
-          this.logger.log(`👤 TITULAR: ${empleado.nombre_completo} -> ANCLA: ${anchorDateStr} -> FASE: ${faseIni} -> OFFSET MES: ${offsetPersonalizado} (sin historial previo)`);
+          this.logger.log(`👤 TITULAR: ${empleado.nombre_completo} -> ANCLA: ${anchorDateStr} -> FASE: ${faseIni} -> OFFSET MES: ${offsetPersonalizado} (${usarFaseManualExplicita ? 'fase manual explícita' : 'sin historial previo'})`);
         }
 
         const offsetInicial = offsetPersonalizado;
@@ -545,7 +560,7 @@ export class AsignarTurnosService {
         for (let dia = 0; dia < numeroDeDiasAGenerar; dia++) {
           const fechaTurno = new Date(fechaBase);
           fechaTurno.setDate(fechaTurno.getDate() + dia);
-          const fechaStr = fechaTurno.toISOString().split('T')[0];
+          const fechaStr = this.formatDateLocal(fechaTurno);
 
           // Detección de salto de día para inserción parcial
           let skipInsert = false;
@@ -1249,23 +1264,18 @@ export class AsignarTurnosService {
 
   /**
    * 🔄 Regenerar turnos para un subpuesto
-   * Elimina turnos futuros y los vuelve a generar con la configuración actual
+   * Elimina y vuelve a generar los turnos desde el día 1 del mes (o desde fechaInicio si se indica)
    */
   async regenerarTurnos(subpuesto_id: number, userId: number, fechaInicio?: string) {
     this.logger.log(`♻️ Regenerando turnos para subpuesto ${subpuesto_id}`);
 
-    let fechaReferencia: string;
-    if (fechaInicio) {
-      fechaReferencia = fechaInicio;
-    } else {
-      const fechaManana = new Date();
-      fechaManana.setDate(fechaManana.getDate() + 1);
-      fechaReferencia = fechaManana.toISOString().split('T')[0];
-    }
+    const hoy = new Date();
+    const primerDiaMesActual = `${hoy.getFullYear()}-${String(hoy.getMonth() + 1).padStart(2, '0')}-01`;
+    const fechaReferencia = fechaInicio || primerDiaMesActual;
 
     // 🛡️ RESTRICCIÓN DE INTEGRIDAD: Validar observaciones antes de proceder a la regeneración
     const supabase = this.supabaseService.getClient();
-    const { count: obsCount, error: obsError } = await supabase
+    const { count: obsCount } = await supabase
       .from('turnos')
       .select('id', { count: 'exact', head: true })
       .eq('subpuesto_id', subpuesto_id)
@@ -1279,24 +1289,25 @@ export class AsignarTurnosService {
       throw new BadRequestException('No es posible regenerar los turnos porque existen registros con observaciones o cambios manuales. Procesa estos cambios individualmente o elimínalos manualmente si es correcto.');
     }
 
-    // 1. Eliminar turnos futuros (desde la fecha de referencia en adelante)
-    const { message, eliminados } = await this.eliminarTurnos(
+    // 1. Eliminar turnos desde la fecha de referencia (por defecto día 1 del mes) en adelante
+    const { eliminados } = await this.eliminarTurnos(
       subpuesto_id,
       fechaReferencia,
       '2099-12-31' // Fecha lejana
     );
 
-    this.logger.log(`🗑️ Se eliminaron ${eliminados} turnos futuros (desde ${fechaReferencia})`);
+    this.logger.log(`🗑️ Se eliminaron ${eliminados} turnos (desde ${fechaReferencia})`);
 
-    // 2. Generar nuevos turnos para múltiples meses (desde fechaReferencia hasta fin del próximo mes)
+    // 2. Generar nuevos turnos desde fechaReferencia hasta el máximo entre (mes actual + 1) y el mes solicitado
     try {
-      const [startYear, startMonth] = fechaReferencia.split('-').map(Number);
-      const hoy = new Date();
-      const endYear = hoy.getFullYear() + (hoy.getMonth() === 11 ? 1 : 0);
-      const endMonth = (hoy.getMonth() + 1) % 12 + 1; // Próximo mes (1-indexed)
-      
-      // Asegurar que endMonth tenga el valor correcto si es diciembre/enero
-      const targetEndMonth = hoy.getMonth() === 11 ? 1 : hoy.getMonth() + 2;
+      const [startYear, startMonth, startDay] = fechaReferencia.split('-').map(Number);
+      const nextMonthDate = new Date(hoy.getFullYear(), hoy.getMonth() + 1, 1);
+      const nextMonthYM = nextMonthDate.getFullYear() * 12 + (nextMonthDate.getMonth() + 1);
+      const startYM = startYear * 12 + startMonth;
+      const maxYM = Math.max(nextMonthYM, startYM);
+
+      const endYear = Math.floor((maxYM - 1) / 12);
+      const targetEndMonth = ((maxYM - 1) % 12) + 1;
 
       let currentYear = startYear;
       let currentMonth = startMonth;
@@ -1311,7 +1322,7 @@ export class AsignarTurnosService {
         // Para el primer mes, usamos la fechaReferencia exacta. Para los demás, el día 1.
         const isFirstMonth = currentYear === startYear && currentMonth === startMonth;
         const fechaIteracion = isFirstMonth ? fechaReferencia : fechaInicioMes;
-        const shouldFillMonth = !isFirstMonth;
+        const shouldFillMonth = !isFirstMonth || startDay === 1;
 
         this.logger.log(` month 🚀 Generando mes: ${currentMonth}/${currentYear} (desde ${fechaIteracion}, fill: ${shouldFillMonth})`);
 
