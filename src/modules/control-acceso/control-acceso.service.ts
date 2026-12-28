@@ -5737,55 +5737,59 @@ export class ControlAccesoService implements OnModuleInit {
           telefono: rec.telefono || null,
           telefono2: rec.telefono2 || null,
           torre: rec.torre || null,
-          apartamento: rec.apartamento || null,
+          apartamento: rec.apartamento || rec.bodega_entidad || null,
           puesto_id: rec.lugar?.creado_por || null,
         });
 
-        // Sincronizar información del vehículo si aplica
-        if (residentResult?.residente?.id && rec.placa_vehiculo) {
-          const placaUpper = String(rec.placa_vehiculo).trim().toUpperCase();
-          try {
-            const { data: existingVehRes } = await admin
-              .from('residentes_vehiculos')
-              .select('id')
-              .eq('residente_id', residentResult.residente.id)
-              .eq('placa', placaUpper)
-              .maybeSingle();
-
-            if (!existingVehRes) {
-              await admin
+        // Sincronizar información de vehículos si aplica (uno o múltiples)
+        const vehiculosToSync = this.normalizeVehiculosRecopilacion(rec);
+        if (residentResult?.residente?.id && vehiculosToSync.length > 0) {
+          for (const veh of vehiculosToSync) {
+            const placaUpper = veh.placa;
+            const tipoVehiculo = veh.tipo_vehiculo === 'moto' ? 'moto' : 'carro';
+            try {
+              const { data: existingVehRes } = await admin
                 .from('residentes_vehiculos')
-                .insert({
-                  residente_id: residentResult.residente.id,
-                  placa: placaUpper,
-                  color: rec.color_vehiculo || null,
-                  tipo_vehiculo: 'carro'
-                });
+                .select('id')
+                .eq('residente_id', residentResult.residente.id)
+                .eq('placa', placaUpper)
+                .maybeSingle();
+
+              if (!existingVehRes) {
+                await admin
+                  .from('residentes_vehiculos')
+                  .insert({
+                    residente_id: residentResult.residente.id,
+                    placa: placaUpper,
+                    color: veh.color || null,
+                    tipo_vehiculo: veh.tipo_vehiculo || 'carro'
+                  });
+              }
+
+              const { data: existingVeh } = await admin
+                .from('vehiculos')
+                .select('id')
+                .eq('placa', placaUpper)
+                .maybeSingle();
+
+              const vehPayload = {
+                tipo: tipoVehiculo,
+                placa: placaUpper,
+                marca: 'Genérico',
+                modelo: 'Genérico',
+                color: veh.color || null,
+                tarjeta_propietario: rec.cedula,
+                activo: true
+              };
+
+              if (!existingVeh) {
+                await admin.from('vehiculos').insert(vehPayload);
+              } else {
+                await admin.from('vehiculos').update(vehPayload).eq('placa', placaUpper);
+              }
+            } catch (vehErr) {
+              this.logger.warn(`⚠️ [VEHICULO SYNC] Error sincronizando vehículo ${placaUpper}: ${vehErr.message}`);
             }
-
-            const { data: existingVeh } = await admin
-              .from('vehiculos')
-              .select('id')
-              .eq('placa', placaUpper)
-              .maybeSingle();
-
-            const vehPayload = {
-              tipo: 'carro',
-              placa: placaUpper,
-              marca: 'Genérico',
-              modelo: 'Genérico',
-              color: rec.color_vehiculo || null,
-              tarjeta_propietario: rec.cedula,
-              activo: true
-            };
-
-            if (!existingVeh) {
-              await admin.from('vehiculos').insert(vehPayload);
-            } else {
-              await admin.from('vehiculos').update(vehPayload).eq('placa', placaUpper);
-            }
-          } catch (vehErr) {
-            this.logger.warn(`⚠️ [VEHICULO SYNC] Error sincronizando vehículo ${placaUpper}: ${vehErr.message}`);
           }
         }
       } catch (authErr) {
@@ -6352,6 +6356,42 @@ export class ControlAccesoService implements OnModuleInit {
     }
   }
 
+  private normalizeTipoRecopilacion(tipo?: string): 'residencial' | 'industrial' {
+    return String(tipo || '').trim().toLowerCase() === 'industrial' ? 'industrial' : 'residencial';
+  }
+
+  private normalizeVehiculosRecopilacion(input: any): Array<{ placa: string; color: string | null; tipo_vehiculo: string }> {
+    const result: Array<{ placa: string; color: string | null; tipo_vehiculo: string }> = [];
+    const seen = new Set<string>();
+
+    const rawList = Array.isArray(input?.vehiculos) ? input.vehiculos : [];
+    for (const item of rawList) {
+      const placa = String(item?.placa || item?.placa_vehiculo || '').trim().toUpperCase();
+      if (!placa || seen.has(placa)) continue;
+      seen.add(placa);
+      const color = item?.color || item?.color_vehiculo;
+      const tipo = item?.tipo_vehiculo || item?.tipo || 'carro';
+      result.push({
+        placa,
+        color: color && String(color).trim() ? String(color).trim() : null,
+        tipo_vehiculo: String(tipo).trim().toLowerCase() || 'carro',
+      });
+    }
+
+    if (result.length === 0 && input?.placa_vehiculo) {
+      const placa = String(input.placa_vehiculo).trim().toUpperCase();
+      if (placa) {
+        result.push({
+          placa,
+          color: input.color_vehiculo && String(input.color_vehiculo).trim() ? String(input.color_vehiculo).trim() : null,
+          tipo_vehiculo: 'carro',
+        });
+      }
+    }
+
+    return result;
+  }
+
   async getLugaresRecopilacion() {
     const query = `
       SELECT 
@@ -6376,15 +6416,18 @@ export class ControlAccesoService implements OnModuleInit {
     nombre_lugar: string;
     descripcion?: string;
     requiere_torre?: boolean;
+    tipo_recopilacion?: string;
     codigo_seguridad?: string;
     creado_por?: number;
     fecha_vigencia?: string;
   }) {
     const token = randomBytes(16).toString('hex');
+    const tipoRecopilacion = this.normalizeTipoRecopilacion(input.tipo_recopilacion);
     const payload = {
       nombre_lugar: input.nombre_lugar,
       descripcion: input.descripcion || null,
-      requiere_torre: input.requiere_torre ?? false,
+      tipo_recopilacion: tipoRecopilacion,
+      requiere_torre: tipoRecopilacion === 'industrial' ? false : (input.requiere_torre ?? false),
       token_publico: token,
       codigo_seguridad: input.codigo_seguridad || null,
       fecha_vigencia: input.fecha_vigencia || null,
@@ -6408,13 +6451,16 @@ export class ControlAccesoService implements OnModuleInit {
     nombre_lugar: string;
     descripcion?: string;
     requiere_torre?: boolean;
+    tipo_recopilacion?: string;
     codigo_seguridad?: string;
     fecha_vigencia?: string;
   }) {
+    const tipoRecopilacion = this.normalizeTipoRecopilacion(input.tipo_recopilacion);
     const payload = {
       nombre_lugar: input.nombre_lugar,
       descripcion: input.descripcion || null,
-      requiere_torre: input.requiere_torre ?? false,
+      tipo_recopilacion: tipoRecopilacion,
+      requiere_torre: tipoRecopilacion === 'industrial' ? false : (input.requiere_torre ?? false),
       codigo_seguridad: input.codigo_seguridad || null,
       fecha_vigencia: input.fecha_vigencia || null,
       updated_at: new Date().toISOString(),
@@ -6469,7 +6515,7 @@ export class ControlAccesoService implements OnModuleInit {
     const { data, error } = await this.supabase
       .getClient()
       .from('control_acceso_recoleccion_lugares')
-      .select('id,nombre_lugar,descripcion,requiere_torre,activo,fecha_vigencia')
+      .select('id,nombre_lugar,descripcion,requiere_torre,tipo_recopilacion,activo,fecha_vigencia')
       .eq('token_publico', token)
       .maybeSingle();
     if (error) throw error;
@@ -6561,6 +6607,22 @@ export class ControlAccesoService implements OnModuleInit {
     }
     if (!fotoUrl) throw new Error('No se pudo guardar la foto de rostro');
 
+    const esIndustrial = form.tipo_recopilacion === 'industrial';
+    const bodegaEntidad = body?.bodega_entidad && String(body.bodega_entidad).trim()
+      ? String(body.bodega_entidad).trim()
+      : null;
+
+    if (esIndustrial && !bodegaEntidad) {
+      throw new Error('Debe indicar la bodega, lugar o entidad a la que ingresa');
+    }
+
+    const vehiculosNorm = body?.tiene_vehiculo ? this.normalizeVehiculosRecopilacion(body) : [];
+    if (body?.tiene_vehiculo && vehiculosNorm.length === 0) {
+      throw new Error('Debe ingresar al menos una placa de vehículo');
+    }
+    const primaryVeh = vehiculosNorm[0] || null;
+    const tieneVehiculo = vehiculosNorm.length > 0;
+
     const payload = {
       lugar_id: form.id,
       nombre_completo: body.nombre_completo,
@@ -6568,11 +6630,13 @@ export class ControlAccesoService implements OnModuleInit {
       telefono: body.telefono,
       telefono2: body.telefono2 || null,
       correo_electronico: body.correo_electronico || null,
-      apartamento: body.apartamento || null,
-      torre: body.torre || null,
-      tiene_vehiculo: !!body.tiene_vehiculo,
-      placa_vehiculo: body.placa_vehiculo || null,
-      color_vehiculo: body.color_vehiculo || null,
+      apartamento: esIndustrial ? null : (body.apartamento || null),
+      torre: esIndustrial ? null : (body.torre || null),
+      bodega_entidad: esIndustrial ? bodegaEntidad : null,
+      tiene_vehiculo: tieneVehiculo,
+      placa_vehiculo: primaryVeh ? primaryVeh.placa : null,
+      color_vehiculo: primaryVeh ? primaryVeh.color : null,
+      vehiculos: vehiculosNorm,
       foto_rostro_url: fotoUrl,
       acepta_tratamiento_datos: true,
       acepta_ingreso_prolicontrol: !!body.acepta_ingreso_prolicontrol,
@@ -6967,6 +7031,10 @@ export class ControlAccesoService implements OnModuleInit {
       fechaEntrega = null;
     }
 
+    const vehiculosNorm = input.tiene_vehiculo ? this.normalizeVehiculosRecopilacion(input) : [];
+    const primaryVeh = vehiculosNorm[0] || null;
+    const tieneVehiculo = vehiculosNorm.length > 0;
+
     const payload: any = {
       nombre_completo: input.nombre_completo ? String(input.nombre_completo).trim() : input.nombre_completo,
       cedula: input.cedula ? String(input.cedula).trim() : input.cedula,
@@ -6975,9 +7043,11 @@ export class ControlAccesoService implements OnModuleInit {
       correo_electronico: input.correo_electronico && String(input.correo_electronico).trim() ? String(input.correo_electronico).trim() : null,
       apartamento: input.apartamento && String(input.apartamento).trim() ? String(input.apartamento).trim() : null,
       torre: input.torre && String(input.torre).trim() ? String(input.torre).trim() : null,
-      tiene_vehiculo: !!input.tiene_vehiculo,
-      placa_vehiculo: input.tiene_vehiculo && input.placa_vehiculo && String(input.placa_vehiculo).trim() ? String(input.placa_vehiculo).trim() : null,
-      color_vehiculo: input.tiene_vehiculo && input.color_vehiculo && String(input.color_vehiculo).trim() ? String(input.color_vehiculo).trim() : null,
+      bodega_entidad: input.bodega_entidad && String(input.bodega_entidad).trim() ? String(input.bodega_entidad).trim() : null,
+      tiene_vehiculo: tieneVehiculo,
+      placa_vehiculo: primaryVeh ? primaryVeh.placa : null,
+      color_vehiculo: primaryVeh ? primaryVeh.color : null,
+      vehiculos: vehiculosNorm,
       codigo_tarjeta: tagCode,
       tarjeta_entregada: entregada,
       tarjeta_fecha_entrega: fechaEntrega,

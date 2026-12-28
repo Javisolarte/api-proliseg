@@ -423,6 +423,7 @@ export class ControlAccesoController {
       nombre_lugar: string;
       descripcion?: string;
       requiere_torre?: boolean;
+      tipo_recopilacion?: string;
       codigo_seguridad?: string;
       creado_por?: number;
       fecha_vigencia?: string;
@@ -439,6 +440,7 @@ export class ControlAccesoController {
       nombre_lugar: string;
       descripcion?: string;
       requiere_torre?: boolean;
+      tipo_recopilacion?: string;
       codigo_seguridad?: string;
       fecha_vigencia?: string;
     }
