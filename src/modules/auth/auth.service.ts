@@ -4,6 +4,7 @@ import {
   BadRequestException,
   NotFoundException,
   InternalServerErrorException,
+  HttpException,
   Logger,
 } from '@nestjs/common';
 import { SupabaseService } from '../supabase/supabase.service';
@@ -19,7 +20,9 @@ export class AuthService {
   private formatearPermisos(permisos: any[]) {
     const permisosUnicos = Array.from(
       new Map(
-        permisos.map((p) => [p.modulos.id, p.modulos])
+        (permisos || [])
+          .filter((p) => p?.modulos?.id != null)
+          .map((p) => [p.modulos.id, p.modulos])
       ).values()
     );
 
@@ -36,7 +39,9 @@ export class AuthService {
    * 🚪 LOGOUT: Marca la sesión como inactiva en la base de datos
    */
   async logout(user: any, accessToken?: string) {
-    const supabase = this.supabaseService.getClient();
+    const supabase = accessToken
+      ? this.supabaseService.getClientWithAuth(accessToken)
+      : this.supabaseService.getClient();
 
     try {
       this.logger.log(`🚪 Cerrando sesión del usuario ID: ${user?.id}`);
@@ -90,7 +95,7 @@ export class AuthService {
       };
     } catch (err) {
       this.logger.error(`❌ Error en logout: ${err.message}`);
-      throw err instanceof BadRequestException
+      throw err instanceof HttpException
         ? err
         : new InternalServerErrorException('Error interno al cerrar sesión.');
     }
@@ -100,7 +105,7 @@ export class AuthService {
    * 🔐 LOGIN: Autentica un usuario existente y obtiene todos sus permisos
    */
   async login(loginDto: LoginDto, req?: any) {
-    const supabase = this.supabaseService.getClient();
+    const authClient = this.supabaseService.createAnonClient();
 
     try {
       this.logger.log(`🟢 Intentando login de ${loginDto.email}`);
@@ -111,8 +116,8 @@ export class AuthService {
         });
       }
 
-      // 🔹 Autenticación
-      const { data, error } = await supabase.auth.signInWithPassword({
+      // 🔹 Autenticación usando cliente aislado (sin mutar sesión del singleton)
+      const { data, error } = await authClient.auth.signInWithPassword({
         email: loginDto.email,
         password: loginDto.password,
       });
@@ -124,14 +129,17 @@ export class AuthService {
         });
       }
 
+      const userClient = this.supabaseService.getClientWithAuth(data.session.access_token);
+
       // 🔹 Obtener datos del usuario externo
-      const { data: usuarioExterno, error: userError } = await supabase
+      const { data: usuarioExterno, error: userError } = await userClient
         .from('usuarios_externos')
         .select('*')
         .eq('user_id', data.user.id)
         .single();
 
       if (userError) {
+        this.logger.error(`❌ Error consultando usuarios_externos (${data.user.id}): ${userError.message}`);
         throw new InternalServerErrorException({
           message: 'Error al obtener datos del usuario externo',
           supabase_error: userError.message,
@@ -139,13 +147,14 @@ export class AuthService {
       }
 
       // 🔹 Permisos del usuario
-      const { data: permisosUsuario, error: permisosError } = await supabase
+      const { data: permisosUsuario, error: permisosError } = await userClient
         .from('roles_modulos_usuarios_externos')
         .select('modulo_id, modulos(*)')
         .eq('usuario_id', usuarioExterno.id)
         .eq('concedido', true);
 
       if (permisosError) {
+        this.logger.error(`❌ Error consultando permisos (${usuarioExterno.id}): ${permisosError.message}`);
         throw new InternalServerErrorException({
           message: 'Error al obtener permisos del usuario',
           supabase_error: permisosError.message,
@@ -163,7 +172,7 @@ export class AuthService {
       const userAgent = req?.headers['user-agent'] || 'unknown';
 
       // 📌 Registrar sesión en la tabla sesiones_usuario en segundo plano (asíncrono) para no demorar la respuesta de login
-      supabase
+      userClient
         .from('sesiones_usuario')
         .insert({
           usuario_id: usuarioExterno.id,
@@ -196,8 +205,7 @@ export class AuthService {
       };
     } catch (err) {
       this.logger.error(`❌ Error en login: ${err.message}`);
-      throw err instanceof UnauthorizedException ||
-        err instanceof BadRequestException
+      throw err instanceof HttpException
         ? err
         : new InternalServerErrorException('Error interno en el login.');
     }
@@ -359,7 +367,7 @@ export class AuthService {
       };
     } catch (err) {
       this.logger.error(`❌ Error en register: ${err.message}`);
-      throw err instanceof BadRequestException
+      throw err instanceof HttpException
         ? err
         : new InternalServerErrorException('Error interno al registrar usuario.');
     }
@@ -369,7 +377,9 @@ export class AuthService {
    * 👤 PROFILE: Obtiene el perfil completo con sus permisos
    */
   async getProfile(userIdentifier: string | number, accessToken?: string) {
-    const supabase = this.supabaseService.getClient();
+    const supabase = accessToken
+      ? this.supabaseService.getClientWithAuth(accessToken)
+      : this.supabaseService.getClient();
 
     try {
       this.logger.log(`📥 [getProfile] ID recibido: ${userIdentifier}`);
@@ -425,9 +435,9 @@ export class AuthService {
       };
     } catch (err) {
       this.logger.error(`🚨 Error en getProfile: ${err.message}`);
-      throw new InternalServerErrorException(
-        'Error interno al obtener perfil de usuario.'
-      );
+      throw err instanceof HttpException
+        ? err
+        : new InternalServerErrorException('Error interno al obtener perfil de usuario.');
     }
   }
 

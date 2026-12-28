@@ -7,6 +7,7 @@ import {
   Logger,
   BadRequestException,
   InternalServerErrorException,
+  HttpException,
   Req,
   Patch,
   Param,
@@ -43,7 +44,7 @@ export class AuthController {
   @ApiResponse({ status: 400, description: 'Datos inválidos o incompletos' })
   @ApiResponse({ status: 401, description: 'Credenciales inválidas' })
   async login(@Body() loginDto: LoginDto, @Req() req: Request) {
-    this.logger.log(`📥 [LOGIN] Body recibido: ${JSON.stringify(loginDto, null, 2)}`);
+    this.logger.log(`📥 [LOGIN] Solicitud recibida para: ${loginDto?.email || 'sin-email'}`);
 
     if (!loginDto?.email || !loginDto?.password) {
       this.logger.warn('⚠️ Faltan credenciales en la solicitud');
@@ -56,9 +57,9 @@ export class AuthController {
       return result;
     } catch (error) {
       this.logger.error(`❌ [LOGIN] Error: ${error.message}`);
-      throw error instanceof BadRequestException
+      throw error instanceof HttpException
         ? error
-        : new InternalServerErrorException(error.message);
+        : new InternalServerErrorException(error?.message || 'Error interno en el login.');
     }
   }
 
@@ -83,9 +84,9 @@ export class AuthController {
       return result;
     } catch (error) {
       this.logger.error(`❌ [REGISTER] Error: ${error.message}`);
-      throw error instanceof BadRequestException
+      throw error instanceof HttpException
         ? error
-        : new InternalServerErrorException(error.message);
+        : new InternalServerErrorException(error?.message || 'Error al registrar usuario.');
     }
   }
 
@@ -110,7 +111,9 @@ export class AuthController {
       return result;
     } catch (error) {
       this.logger.error(`❌ [PROFILE] Error: ${error.message}`);
-      throw new InternalServerErrorException('Error al obtener el perfil del usuario.');
+      throw error instanceof HttpException
+        ? error
+        : new InternalServerErrorException('Error al obtener el perfil del usuario.');
     }
   }
 
@@ -131,7 +134,9 @@ export class AuthController {
       return result;
     } catch (error) {
       this.logger.error(`❌ [LOGOUT] Error: ${error.message}`);
-      throw new InternalServerErrorException('Error al cerrar sesión.');
+      throw error instanceof HttpException
+        ? error
+        : new InternalServerErrorException('Error al cerrar sesión.');
     }
   }
 

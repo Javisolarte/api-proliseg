@@ -1,15 +1,8 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
-import * as dns from 'dns';
-import * as net from 'net';
-
 import { LocalStorageClient } from '../common/storage/local-storage-client';
-
-try {
-  dns.setDefaultResultOrder?.('ipv4first');
-  (net as any).setDefaultAutoSelectFamilyAttemptTimeout?.(400);
-} catch {}
+import { resolveInternalSupabaseUrl } from '../common/utils/supabase-url.util';
 
 @Injectable()
 export class SupabaseService implements OnModuleInit {
@@ -21,15 +14,10 @@ export class SupabaseService implements OnModuleInit {
   constructor(private readonly configService: ConfigService) {}
 
   private getResolvedUrl(): string {
-    const rawUrl = this.configService.get<string>('INTERNAL_SUPABASE_URL') || this.configService.get<string>('SUPABASE_URL');
-    if (process.env.INTERNAL_SUPABASE_URL) {
-      return process.env.INTERNAL_SUPABASE_URL;
-    }
-    // ⚡ Aceleración de Red Interna: Bypass Cloudflare hacia Kong local en el VPS
-    if (process.env.NODE_ENV === 'production' && rawUrl?.includes('supabase.proliseg.com')) {
-      return 'http://supabase-kong:8000';
-    }
-    return rawUrl || '';
+    return resolveInternalSupabaseUrl(
+      this.configService.get<string>('SUPABASE_URL'),
+      this.configService.get<string>('INTERNAL_SUPABASE_URL'),
+    );
   }
 
   onModuleInit() {
@@ -45,7 +33,7 @@ export class SupabaseService implements OnModuleInit {
 
     // Cliente normal (RLS activado)
     this.supabaseClient = createClient(supabaseUrl, supabaseAnonKey, {
-      auth: { autoRefreshToken: true, persistSession: false },
+      auth: { autoRefreshToken: false, persistSession: false },
     });
 
     // Cliente admin (bypass RLS)

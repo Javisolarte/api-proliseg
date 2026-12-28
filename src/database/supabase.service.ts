@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 
 import { LocalStorageClient } from '../common/storage/local-storage-client';
+import { resolveInternalSupabaseUrl } from '../common/utils/supabase-url.util';
 
 @Injectable()
 export class SupabaseService implements OnModuleInit {
@@ -13,8 +14,15 @@ export class SupabaseService implements OnModuleInit {
 
   constructor(private readonly configService: ConfigService) { }
 
+  private getResolvedUrl(): string {
+    return resolveInternalSupabaseUrl(
+      this.configService.get<string>('SUPABASE_URL'),
+      this.configService.get<string>('INTERNAL_SUPABASE_URL'),
+    );
+  }
+
   onModuleInit() {
-    const supabaseUrl = this.configService.get<string>('SUPABASE_URL');
+    const supabaseUrl = this.getResolvedUrl();
     const supabaseAnonKey = this.configService.get<string>('SUPABASE_ANON_KEY');
     const supabaseServiceKey = this.configService.get<string>('SUPABASE_SERVICE_ROLE_KEY');
 
@@ -22,9 +30,11 @@ export class SupabaseService implements OnModuleInit {
       throw new Error('❌ Supabase configuration is missing');
     }
 
+    this.logger.log(`⚡ Database SupabaseService conectando a: ${supabaseUrl}`);
+
     // Cliente usuario normal (respeta RLS)
     this.client = createClient(supabaseUrl, supabaseAnonKey, {
-      auth: { autoRefreshToken: true, persistSession: false },
+      auth: { autoRefreshToken: false, persistSession: false },
     });
 
     // Cliente administrador (bypass RLS)
@@ -60,7 +70,7 @@ export class SupabaseService implements OnModuleInit {
 
   /** Cliente con token de usuario */
   getClientWithAuth(token: string): SupabaseClient {
-    const supabaseUrl = this.configService.get<string>('SUPABASE_URL');
+    const supabaseUrl = this.getResolvedUrl();
     const supabaseAnonKey = this.configService.get<string>('SUPABASE_ANON_KEY');
 
     if (!supabaseUrl || !supabaseAnonKey) {

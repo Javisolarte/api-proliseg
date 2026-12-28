@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 
 import { LocalStorageClient } from '../../common/storage/local-storage-client';
+import { resolveInternalSupabaseUrl } from '../../common/utils/supabase-url.util';
 
 @Injectable()
 export class SupabaseService implements OnModuleInit {
@@ -13,8 +14,25 @@ export class SupabaseService implements OnModuleInit {
 
   constructor(private readonly configService: ConfigService) { }
 
+  private getResolvedUrl(): string {
+    return resolveInternalSupabaseUrl(
+      this.configService.get<string>('SUPABASE_URL'),
+      this.configService.get<string>('INTERNAL_SUPABASE_URL'),
+    );
+  }
+
+  private attachLocalStorage(client: SupabaseClient): SupabaseClient {
+    if (this.localStorageClient) {
+      Object.defineProperty(client, 'storage', {
+        get: () => this.localStorageClient,
+        configurable: true,
+      });
+    }
+    return client;
+  }
+
   onModuleInit() {
-    const supabaseUrl = this.configService.get<string>('SUPABASE_URL');
+    const supabaseUrl = this.getResolvedUrl();
     const supabaseAnonKey = this.configService.get<string>('SUPABASE_ANON_KEY');
     const supabaseServiceRoleKey = this.configService.get<string>('SUPABASE_SERVICE_ROLE_KEY');
 
@@ -22,9 +40,11 @@ export class SupabaseService implements OnModuleInit {
       throw new Error('❌ Supabase configuration keys are missing (URL, ANON_KEY, SERVICE_ROLE_KEY)');
     }
 
-    // Cliente normal (RLS activado)
+    this.logger.log(`⚡ Supabase Service conectando a: ${supabaseUrl}`);
+
+    // Cliente normal (RLS activado, sin estado mutable de sesión entre peticiones)
     this.supabaseClient = createClient(supabaseUrl, supabaseAnonKey, {
-      auth: { autoRefreshToken: true, persistSession: false },
+      auth: { autoRefreshToken: false, persistSession: false },
     });
 
     // Cliente admin (bypass RLS)
@@ -34,16 +54,26 @@ export class SupabaseService implements OnModuleInit {
 
     // Inicializar almacenamiento local SSD
     this.localStorageClient = new LocalStorageClient();
-    Object.defineProperty(this.supabaseClient, 'storage', {
-      get: () => this.localStorageClient,
-      configurable: true,
-    });
-    Object.defineProperty(this.supabaseAdmin, 'storage', {
-      get: () => this.localStorageClient,
-      configurable: true,
-    });
+    this.attachLocalStorage(this.supabaseClient);
+    this.attachLocalStorage(this.supabaseAdmin);
 
     this.logger.log('✅ Supabase clients & Local SSD Storage initialized successfully');
+  }
+
+  /** Crea un cliente anónimo aislado (sin mutar sesión del singleton) */
+  createAnonClient(): SupabaseClient {
+    const supabaseUrl = this.getResolvedUrl();
+    const supabaseAnonKey = this.configService.get<string>('SUPABASE_ANON_KEY');
+
+    if (!supabaseUrl || !supabaseAnonKey) {
+      throw new Error('Supabase URL or Anon Key not defined in configuration');
+    }
+
+    return this.attachLocalStorage(
+      createClient(supabaseUrl, supabaseAnonKey, {
+        auth: { autoRefreshToken: false, persistSession: false },
+      }),
+    );
   }
 
   /** Retorna cliente anónimo (RLS activo) */
@@ -60,24 +90,26 @@ export class SupabaseService implements OnModuleInit {
 
   /** Crea un cliente con token de usuario autenticado */
   getClientWithAuth(token: string): SupabaseClient {
-    const supabaseUrl = this.configService.get<string>('SUPABASE_URL');
+    const supabaseUrl = this.getResolvedUrl();
     const supabaseAnonKey = this.configService.get<string>('SUPABASE_ANON_KEY');
 
     if (!supabaseUrl || !supabaseAnonKey) {
       throw new Error('Supabase URL or Anon Key not defined in configuration');
     }
 
-    return createClient(supabaseUrl, supabaseAnonKey, {
-      global: {
-        headers: {
-          Authorization: `Bearer ${token}`,
+    return this.attachLocalStorage(
+      createClient(supabaseUrl, supabaseAnonKey, {
+        global: {
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
         },
-      },
-      auth: {
-        autoRefreshToken: false,
-        persistSession: false,
-      },
-    });
+        auth: {
+          autoRefreshToken: false,
+          persistSession: false,
+        },
+      }),
+    );
   }
 
   /** Verifica token y retorna el usuario */
