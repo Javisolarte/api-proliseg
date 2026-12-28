@@ -110,7 +110,7 @@ export class AspirantesService {
         if (error) throw new InternalServerErrorException(error.message);
 
         const { data: todosIntentos } = await db.from('aspirantes_intentos_prueba')
-            .select('*, aspirantes_pruebas(*)');
+            .select('id, aspirante_id, presentado, fecha_fin_real, porcentaje, puntaje_obtenido, dictamen_psicologico, aprobado, pdf_prueba_url, aspirantes_pruebas(id, tipo, nombre)');
 
         const result = (aspirantes || []).map((asp: any) => {
             const aspIntentos = (todosIntentos || []).filter((i: any) => String(i.aspirante_id) === String(asp.id));
@@ -187,7 +187,7 @@ export class AspirantesService {
     async listarPendientesCalificar() {
         const db = this.supabase.getClient();
         const { data, error } = await db.from('aspirantes_intentos_prueba')
-            .select('*, aspirantes(*), aspirantes_pruebas(*)')
+            .select('id, aspirante_id, prueba_id, token, presentado, aprobado, puntaje_obtenido, porcentaje, fecha_programada, fecha_inicio_real, fecha_fin_real, dictamen_psicologico, observaciones_evaluacion, pdf_prueba_url, created_at, aspirantes(id, nombre_completo, cedula, correo, telefono, estado), aspirantes_pruebas(id, nombre, tipo)')
             .eq('presentado', true)
             .order('fecha_fin_real', { ascending: false });
 

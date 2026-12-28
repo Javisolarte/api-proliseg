@@ -8,6 +8,7 @@ import {
   forwardRef,
 } from "@nestjs/common";
 import { Reflector } from '@nestjs/core';
+import * as crypto from 'crypto';
 import { IS_PUBLIC_KEY } from '../decorators/public.decorator';
 import { SupabaseService } from "../../supabase/supabase.service";
 import { AuthService } from "../../auth/auth.service";
@@ -16,7 +17,7 @@ import { AuthService } from "../../auth/auth.service";
 export class JwtAuthGuard implements CanActivate {
   private readonly authCache = new Map<string, { userObj: any; expiresAt: number }>();
   private readonly inFlightAuth = new Map<string, Promise<any>>();
-  private readonly CACHE_TTL_MS = 60_000; // 60s de caché en memoria para evitar N+1 por petición
+  private readonly CACHE_TTL_MS = 300_000; // 5 min en memoria (limitado al exp del JWT)
 
   constructor(
     private reflector: Reflector,
@@ -24,6 +25,50 @@ export class JwtAuthGuard implements CanActivate {
     @Inject(forwardRef(() => AuthService))
     private readonly authService: AuthService
   ) { }
+
+  private verifySupabaseJwtLocally(token: string): { id: string; email?: string; expMs?: number } | null {
+    const secret = process.env.SUPABASE_JWT_SECRET;
+    if (!secret) return null;
+
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+
+    const [headerB64, payloadB64, signatureB64] = parts;
+    const expectedSig = crypto
+      .createHmac('sha256', secret)
+      .update(`${headerB64}.${payloadB64}`)
+      .digest();
+    const actualSig = Buffer.from(signatureB64, 'base64url');
+
+    if (
+      expectedSig.length !== actualSig.length ||
+      !crypto.timingSafeEqual(expectedSig, actualSig)
+    ) {
+      throw new UnauthorizedException("Token inválido o firma incorrecta.");
+    }
+
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    if (payload.exp && payload.exp * 1000 <= Date.now()) {
+      throw new UnauthorizedException("Token expirado.");
+    }
+    if (!payload.sub) return null;
+
+    return {
+      id: payload.sub,
+      email: payload.email,
+      expMs: payload.exp ? payload.exp * 1000 : undefined,
+    };
+  }
+
+  private getJwtExpiryMs(token: string): number {
+    try {
+      const parts = token.split('.');
+      if (parts.length !== 3) return Date.now() + this.CACHE_TTL_MS;
+      const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+      if (payload?.exp) return payload.exp * 1000;
+    } catch {}
+    return Date.now() + this.CACHE_TTL_MS;
+  }
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const isPublic = this.reflector.getAllAndOverride<boolean>(IS_PUBLIC_KEY, [
@@ -72,15 +117,16 @@ export class JwtAuthGuard implements CanActivate {
   }
 
   private async resolveAuthenticatedUser(token: string): Promise<any> {
-    // ✅ Verificar el token con Supabase
-    const user = await this.supabaseService.verifyToken(token);
+    // ✅ Verificar el token localmente si SUPABASE_JWT_SECRET está configurado; fallback a GoTrue
+    const localUser = this.verifySupabaseJwtLocally(token);
+    const user = localUser ?? await this.supabaseService.verifyToken(token);
 
     if (!user?.id) {
       throw new UnauthorizedException("Usuario no encontrado en el token.");
     }
 
     // ✅ Obtener el perfil completo primero (resuelve usuarios_externos.id entero)
-    const supabase = this.supabaseService.getClient();
+    const supabase = this.supabaseService.getClientWithAuth(token);
     const perfil = await this.authService.getProfile(user.id, token);
 
     if (!perfil?.user) {
@@ -118,13 +164,15 @@ export class JwtAuthGuard implements CanActivate {
       permisos: perfil.permisos, // 🔥 clave: el guard los podrá leer
     };
 
-    if (this.authCache.size > 500) {
+    if (this.authCache.size > 1000) {
       const oldestKey = this.authCache.keys().next().value;
       if (oldestKey) this.authCache.delete(oldestKey);
     }
+    const jwtExpMs = this.getJwtExpiryMs(token);
+    const expiresAt = Math.min(Date.now() + this.CACHE_TTL_MS, jwtExpMs);
     this.authCache.set(token, {
       userObj,
-      expiresAt: Date.now() + this.CACHE_TTL_MS,
+      expiresAt,
     });
 
     return userObj;

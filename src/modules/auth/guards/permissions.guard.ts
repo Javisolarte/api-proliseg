@@ -21,11 +21,10 @@ export class PermissionsGuard implements CanActivate {
     const requiredPermissions =
       this.reflector.get<string[]>(PERMISSIONS_KEY, context.getHandler()) || [];
 
-    this.logger.log(`🧩 Permisos requeridos: ${requiredPermissions.join(", ")}`);
+    this.logger.debug(`🧩 Permisos requeridos: ${requiredPermissions.join(", ")}`);
 
     // Si no hay permisos requeridos, dejar pasar
     if (!requiredPermissions || requiredPermissions.length === 0) {
-      this.logger.log("✅ No se requieren permisos para esta ruta.");
       return true;
     }
 
@@ -58,7 +57,7 @@ export class PermissionsGuard implements CanActivate {
     // Normalizar a string[]
     const userPermissions = this.normalizePermissions(userPermissionsRaw);
 
-    this.logger.log(`✅ Permisos del usuario: ${userPermissions.join(", ")}`);
+    this.logger.debug(`✅ Permisos del usuario: ${userPermissions.length}`);
 
     // Verificar que el usuario tenga al menos uno de los permisos requeridos
     const hasAny = requiredPermissions.some((requiredPerm) =>
@@ -74,7 +73,6 @@ export class PermissionsGuard implements CanActivate {
       );
     }
 
-    this.logger.log("🟢 Acceso permitido.");
     return true;
   }
 

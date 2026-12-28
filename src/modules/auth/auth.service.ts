@@ -13,8 +13,19 @@ import { LoginDto, RegisterDto, UpdateUserDto, ForgotPasswordDto } from './dto/a
 @Injectable()
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
+  private readonly profileCache = new Map<string, { user: any; permisos: any[]; expiresAt: number }>();
+  private readonly inFlightProfile = new Map<string, Promise<{ user: any; permisos: any[] }>>();
+  private readonly PROFILE_CACHE_TTL_MS = 120_000;
 
   constructor(private readonly supabaseService: SupabaseService) { }
+
+  invalidateProfileCache(userUUID?: string) {
+    if (userUUID) {
+      this.profileCache.delete(userUUID);
+    } else {
+      this.profileCache.clear();
+    }
+  }
 
   // 🔹 Combinar y formatear permisos
   private formatearPermisos(permisos: any[]) {
@@ -88,6 +99,7 @@ export class AuthService {
       }
 
       this.logger.log(`✅ Sesión cerrada correctamente para usuario ID: ${user.id}`);
+      this.invalidateProfileCache(user?.auth_user_id || user?.user_id);
 
       return {
         success: true,
@@ -382,7 +394,7 @@ export class AuthService {
       : this.supabaseService.getClient();
 
     try {
-      this.logger.log(`📥 [getProfile] ID recibido: ${userIdentifier}`);
+      this.logger.debug(`📥 [getProfile] ID recibido: ${userIdentifier}`);
 
       let userUUID: string;
       if (typeof userIdentifier === 'number') {
@@ -401,36 +413,63 @@ export class AuthService {
         userUUID = userIdentifier;
       }
 
-
-      // 🔹 Obtener usuario externo
-      const { data: usuarioExterno, error: userError } = await supabase
-        .from('usuarios_externos')
-        .select('*')
-        .eq('user_id', userUUID)
-        .single();
-
-      if (userError || !usuarioExterno) {
-        throw new UnauthorizedException({
-          message: 'Usuario no encontrado',
-          supabase_error: userError?.message,
-        });
+      const now = Date.now();
+      const cached = this.profileCache.get(userUUID);
+      if (cached && cached.expiresAt > now) {
+        return {
+          success: true,
+          user: cached.user,
+          permisos: cached.permisos,
+          accessToken: accessToken || null,
+        };
       }
 
-      // 🔹 Obtener permisos del usuario
-      const { data: permisosUsuario } = await supabase
-        .from('roles_modulos_usuarios_externos')
-        .select('modulo_id, modulos(*)')
-        .eq('usuario_id', usuarioExterno.id)
-        .eq('concedido', true);
+      let pending = this.inFlightProfile.get(userUUID);
+      if (!pending) {
+        pending = (async () => {
+          const { data: usuarioExterno, error: userError } = await supabase
+            .from('usuarios_externos')
+            .select('*')
+            .eq('user_id', userUUID)
+            .single();
 
-      const permisosFormateados = this.formatearPermisos(permisosUsuario || []);
+          if (userError || !usuarioExterno) {
+            throw new UnauthorizedException({
+              message: 'Usuario no encontrado',
+              supabase_error: userError?.message,
+            });
+          }
 
-      this.logger.log(`✅ Perfil obtenido correctamente: ${usuarioExterno.correo}`);
+          const { data: permisosUsuario } = await supabase
+            .from('roles_modulos_usuarios_externos')
+            .select('modulo_id, modulos(*)')
+            .eq('usuario_id', usuarioExterno.id)
+            .eq('concedido', true);
 
+          const permisosFormateados = this.formatearPermisos(permisosUsuario || []);
+
+          if (this.profileCache.size > 500) {
+            const oldest = this.profileCache.keys().next().value;
+            if (oldest) this.profileCache.delete(oldest);
+          }
+          this.profileCache.set(userUUID, {
+            user: usuarioExterno,
+            permisos: permisosFormateados,
+            expiresAt: Date.now() + this.PROFILE_CACHE_TTL_MS,
+          });
+
+          return { user: usuarioExterno, permisos: permisosFormateados };
+        })().finally(() => {
+          this.inFlightProfile.delete(userUUID);
+        });
+        this.inFlightProfile.set(userUUID, pending);
+      }
+
+      const resolved = await pending;
       return {
         success: true,
-        user: usuarioExterno,
-        permisos: permisosFormateados,
+        user: resolved.user,
+        permisos: resolved.permisos,
         accessToken: accessToken || null,
       };
     } catch (err) {
@@ -501,6 +540,8 @@ export class AuthService {
         });
       }
 
+      this.invalidateProfileCache(updatedUser?.user_id || currentUser?.user_id);
+
       return {
         success: true,
         message: 'Usuario actualizado correctamente',
@@ -537,6 +578,8 @@ export class AuthService {
           supabase_error: error.message,
         });
       }
+
+      this.invalidateProfileCache(data?.user_id);
 
       return {
         success: true,

@@ -155,12 +155,23 @@ import { AsistenciaIotModule } from './modules/asistencia-iot/asistencia-iot.mod
         enabled: true,
       },
     }),
-    CacheModule.register({
+    CacheModule.registerAsync({
       isGlobal: true,
-      store: redisStore,
-      host: process.env.REDIS_HOST || 'localhost',
-      port: parseInt(process.env.REDIS_PORT || '6379'),
-      ttl: 30, // 30 seconds default for global micro-cache (safe and extremely fast)
+      useFactory: () => {
+        const baseConfig = {
+          ttl: 30_000, // 30s en milisegundos (cache-manager v7)
+          max: 600,
+        };
+        if (process.env.REDIS_HOST) {
+          return {
+            ...baseConfig,
+            store: redisStore,
+            host: process.env.REDIS_HOST,
+            port: parseInt(process.env.REDIS_PORT || '6379', 10),
+          };
+        }
+        return baseConfig;
+      },
     }),
 
     // Rate limiting
