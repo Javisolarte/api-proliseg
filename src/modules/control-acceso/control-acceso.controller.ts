@@ -276,6 +276,13 @@ export class ControlAccesoController {
   }
 
   @Public()
+  @Get('event-system-status')
+  @ApiOperation({ summary: 'Consulta el estado de solo lectura de los streams y polling de eventos/llamadas' })
+  getEventSystemStatus() {
+    return this.devicePoller.getEventSystemStatus();
+  }
+
+  @Public()
   @Post('simular-llamada')
   @ApiOperation({ summary: 'Simula un evento de llamada de citófono para probar la interfaz' })
   async simularLlamada(@Body() body: { deviceId?: string }) {

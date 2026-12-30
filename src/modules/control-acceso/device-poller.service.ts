@@ -134,16 +134,44 @@ export class DevicePollerService implements OnModuleInit, OnModuleDestroy {
   private readonly hostBackoffUntil = new Map<string, number>();
   private readonly hostStreamActive = new Set<string>();
   private readonly hostLastPollAt = new Map<string, number>();
+  private setupRetryTimer: NodeJS.Timeout | null = null;
+  private watchdogTimer: NodeJS.Timeout | null = null;
+  private setupInProgress = false;
+  private lastSetupAt: string | null = null;
+  private lastSetupError: string | null = null;
 
   // ─── Ciclo de vida ────────────────────────────────────────────────────────
 
   async onModuleInit() {
     this.logger.log('📡 [EventSystem] Sistema de eventos iniciado.');
-    // Registrar URLs de webhook en las cámaras + iniciar fallback polling
-    setTimeout(() => this.setupAllDevices(), 6_000);
+    // Registrar URLs de webhook en las cámaras + iniciar fallback polling con reintentos
+    this.setupRetryTimer = setTimeout(() => {
+      this.setupRetryTimer = null;
+      this.setupAllDevicesWithRetry(1).catch((err) => {
+        this.logger.error(`❌ [EventSystem] Error inesperado en inicialización: ${err?.message || err}`);
+      });
+    }, 6_000);
+
+    // Watchdog auto-reparable: si no hay dispositivos monitoreados, reintentar inicialización
+    this.watchdogTimer = setInterval(() => {
+      if (!this.setupInProgress && this.fallbackTimers.size === 0) {
+        this.logger.warn('⚠️ [EventSystem] Watchdog detectó 0 dispositivos monitoreados. Reintentando inicialización...');
+        this.setupAllDevicesWithRetry(1).catch((err) => {
+          this.logger.error(`❌ [EventSystem] Error inesperado en watchdog: ${err?.message || err}`);
+        });
+      }
+    }, 60_000);
   }
 
   onModuleDestroy() {
+    if (this.setupRetryTimer) {
+      clearTimeout(this.setupRetryTimer);
+      this.setupRetryTimer = null;
+    }
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
     this.fallbackTimers.forEach(t => clearInterval(t));
     this.fallbackTimers.clear();
     this.dahuaStreamSubscriptions.forEach(s => {
@@ -275,8 +303,30 @@ export class DevicePollerService implements OnModuleInit, OnModuleDestroy {
     this.saveAndEmit(evento);
   }
 
+  /** Consulta de solo lectura del estado del sistema de eventos y streams */
+  public getEventSystemStatus() {
+    const uniqueDeviceIds = new Set(Array.from(this.devicesMap.values()).map((d) => d.id));
+    return {
+      ok: this.fallbackTimers.size > 0,
+      devices_loaded: uniqueDeviceIds.size,
+      fallback_timers: this.fallbackTimers.size,
+      hik_alert_streams_registered: this.hikAlertStreamSubscriptions.size,
+      dahua_streams_registered: this.dahuaStreamSubscriptions.size,
+      active_streams_connected: this.hostStreamActive.size,
+      active_stream_hosts: Array.from(this.hostStreamActive),
+      ws_emitter_connected: !!this.emitFn,
+      setup_in_progress: this.setupInProgress,
+      last_setup_at: this.lastSetupAt,
+      last_setup_error: this.lastSetupError,
+    };
+  }
+
   /** Refresca la lista de dispositivos tras crear/eliminar uno */
   async refreshDeviceList() {
+    if (this.setupRetryTimer) {
+      clearTimeout(this.setupRetryTimer);
+      this.setupRetryTimer = null;
+    }
     this.fallbackTimers.forEach(t => clearInterval(t));
     this.fallbackTimers.clear();
     this.dahuaStreamSubscriptions.forEach(s => {
@@ -290,70 +340,126 @@ export class DevicePollerService implements OnModuleInit, OnModuleDestroy {
     this.devicesMap.clear();
     
     // Ejecutar en segundo plano sin await para no bloquear la respuesta HTTP
-    this.setupAllDevices().catch(err => {
+    this.setupAllDevicesWithRetry(1, true).catch(err => {
       this.logger.error(`❌ [EventSystem] Error en setup en segundo plano: ${err.message}`);
     });
+  }
+
+  private scheduleSetupRetry(attempt: number, reason: string) {
+    if (this.setupRetryTimer) {
+      clearTimeout(this.setupRetryTimer);
+      this.setupRetryTimer = null;
+    }
+    const delayMs = Math.min(60_000, 10_000 * attempt);
+    this.logger.warn(
+      `⏳ [EventSystem] Reintento #${attempt + 1} programado en ${Math.round(delayMs / 1000)}s (motivo: ${reason})`,
+    );
+    this.setupRetryTimer = setTimeout(() => {
+      this.setupRetryTimer = null;
+      this.setupAllDevicesWithRetry(attempt + 1).catch((err) => {
+        this.logger.error(`❌ [EventSystem] Error inesperado en reintento: ${err?.message || err}`);
+      });
+    }, delayMs);
   }
 
   // ─── Setup inicial: registro de webhooks en cámaras ──────────────────────
 
   private async setupAllDevices() {
-    const { data: devices } = await this.supabase
-      .getClient()
-      .from('dispositivos_iot')
-      .select('id, nombre_identificador, ip_direccion, credencial_usuario, credencial_password, configuracion_tecnica')
-      .in('estado', ['operativo', 'mantenimiento']);
+    return this.setupAllDevicesWithRetry(1);
+  }
 
-    this.devicesMap.clear();
-    if (!devices?.length) return;
+  private async setupAllDevicesWithRetry(attempt = 1, force = false) {
+    if (this.setupInProgress && !force) return;
+    this.setupInProgress = true;
+    try {
+      const { data: devices, error } = await this.supabase
+        .getSupabaseAdminClient()
+        .from('dispositivos_iot')
+        .select('id, nombre_identificador, ip_direccion, credencial_usuario, credencial_password, configuracion_tecnica')
+        .in('estado', ['operativo', 'mantenimiento']);
 
-    for (const device of devices as DeviceInfo[]) {
-      this.devicesMap.set(device.id, device);
-      if (device.ip_direccion) {
-        this.devicesMap.set(device.ip_direccion, device);
+      if (error || !devices?.length) {
+        this.lastSetupError = error
+          ? error.message
+          : 'Sin dispositivos operativos/mantenimiento devueltos por Supabase';
+        this.logger.warn(
+          `⚠️ [EventSystem] No se pudieron cargar dispositivos (intento #${attempt}): ${this.lastSetupError}`,
+        );
+        this.scheduleSetupRetry(attempt, this.lastSetupError);
+        return;
       }
+
+      if (this.setupRetryTimer) {
+        clearTimeout(this.setupRetryTimer);
+        this.setupRetryTimer = null;
+      }
+      this.lastSetupError = null;
+      this.lastSetupAt = new Date().toISOString();
+
+      this.devicesMap.clear();
+      for (const device of devices as DeviceInfo[]) {
+        this.devicesMap.set(device.id, device);
+        if (device.ip_direccion) {
+          this.devicesMap.set(device.ip_direccion, device);
+        }
+      }
+
+      this.logger.log(
+        `✅ [EventSystem] Cargados ${devices.length} dispositivos operativos. Iniciando webhooks, streams y polling...`,
+      );
+
+      // URL pública donde las cámaras deben mandar sus eventos
+      const webhookBase = 'https://api.proliseg.com/api/control-acceso/webhook/evento';
+
+      // Iniciar el registro de todos los dispositivos en paralelo para no bloquearse entre sí
+      const setupPromises = (devices as DeviceInfo[]).map(async (device) => {
+        const marca = (device.configuracion_tecnica?.marca || 'hikvision').toLowerCase();
+        const port = device.configuracion_tecnica?.puertos_mapeados?.mapped_http
+          || device.configuracion_tecnica?.puerto
+          || 80;
+        const user = device.credencial_usuario || 'admin';
+        const pass = device.credencial_password || '';
+        const ip = device.ip_direccion;
+        const isHik = marca.includes('hikvision') || marca.includes('hik');
+        const isDahua = !isHik && marca.includes('dahua');
+        const effectiveMarca = isHik || isDahua ? marca : 'hikvision';
+
+        try {
+          // Sincronizar hora del biométrico al iniciar/refrescar
+          await this.syncDeviceTime(device).catch(() => {});
+
+          if (isHik) {
+            // Intentar registrar el webhook en Hikvision
+            await this.registerHikvisionWebhook(device, ip, port, user, pass, webhookBase).catch((err) => {
+              this.logger.warn(`⚠️ [EventSystem] Error al registrar webhook en ${device.nombre_identificador}: ${err.message}`);
+            });
+            // Auto-configurar botón de intercomunicador para llamar al Centro de Gestión Prolicontrol
+            await this.configureHikvisionIntercom(device, ip, port, user, pass).catch(() => {});
+          } else if (isDahua) {
+            await this.dahuaService.cgi(ip, port, user, pass, 'GET', '/cgi-bin/configManager.cgi?action=setConfig&AccessControlGeneral.AccessVoice.CurrentVoiceID=3').catch(() => {});
+            await this.registerDahuaWebhook(device, ip, port, user, pass, webhookBase).catch((err) => {
+              this.logger.warn(`⚠️ [EventSystem] Error al registrar webhook en ${device.nombre_identificador}: ${err.message}`);
+            });
+          } else {
+            // Genérico: intentar Hikvision, si falla usar fallback
+            await this.registerHikvisionWebhook(device, ip, port, user, pass, webhookBase).catch(() => {});
+            await this.configureHikvisionIntercom(device, ip, port, user, pass).catch(() => {});
+          }
+        } finally {
+          // Siempre iniciar polling + stream en tiempo real como garantía aunque falle un paso previo
+          this.startFallbackPolling(device, ip, port, user, pass, effectiveMarca);
+        }
+      });
+
+      await Promise.allSettled(setupPromises);
+    } catch (err: any) {
+      const errMsg = err?.message || String(err);
+      this.lastSetupError = errMsg;
+      this.logger.error(`❌ [EventSystem] Error cargando dispositivos (intento #${attempt}): ${errMsg}`);
+      this.scheduleSetupRetry(attempt, errMsg);
+    } finally {
+      this.setupInProgress = false;
     }
-
-    // URL pública donde las cámaras deben mandar sus eventos
-    const webhookBase = 'https://api.proliseg.com/api/control-acceso/webhook/evento';
-
-    // Iniciar el registro de todos los dispositivos en paralelo para no bloquearse entre sí
-    const setupPromises = (devices as DeviceInfo[]).map(async (device) => {
-      const marca = (device.configuracion_tecnica?.marca || 'hikvision').toLowerCase();
-      const port = device.configuracion_tecnica?.puertos_mapeados?.mapped_http
-        || device.configuracion_tecnica?.puerto
-        || 80;
-      const user = device.credencial_usuario || 'admin';
-      const pass = device.credencial_password || '';
-      const ip = device.ip_direccion;
-
-      // Sincronizar hora del biométrico al iniciar/refrescar
-      await this.syncDeviceTime(device).catch(() => {});
-
-      if (marca.includes('hikvision') || marca.includes('hik')) {
-        // Intentar registrar el webhook en Hikvision
-        await this.registerHikvisionWebhook(device, ip, port, user, pass, webhookBase).catch((err) => {
-          this.logger.warn(`⚠️ [EventSystem] Error al registrar webhook en ${device.nombre_identificador}: ${err.message}`);
-        });
-        // Auto-configurar botón de intercomunicador para llamar al Centro de Gestión Prolicontrol
-        await this.configureHikvisionIntercom(device, ip, port, user, pass).catch(() => {});
-        // Siempre iniciar polling como respaldo de seguridad
-        this.startFallbackPolling(device, ip, port, user, pass, marca);
-      } else if (marca.includes('dahua')) {
-        await this.dahuaService.cgi(ip, port, user, pass, 'GET', '/cgi-bin/configManager.cgi?action=setConfig&AccessControlGeneral.AccessVoice.CurrentVoiceID=3').catch(() => {});
-        await this.registerDahuaWebhook(device, ip, port, user, pass, webhookBase).catch((err) => {
-          this.logger.warn(`⚠️ [EventSystem] Error al registrar webhook en ${device.nombre_identificador}: ${err.message}`);
-        });
-        this.startFallbackPolling(device, ip, port, user, pass, marca);
-      } else {
-        // Genérico: intentar Hikvision, si falla usar fallback
-        await this.registerHikvisionWebhook(device, ip, port, user, pass, webhookBase).catch(() => {});
-        await this.configureHikvisionIntercom(device, ip, port, user, pass).catch(() => {});
-        this.startFallbackPolling(device, ip, port, user, pass, 'hikvision');
-      }
-    });
-
-    await Promise.allSettled(setupPromises);
   }
 
   // ─── Registro de webhook en Hikvision ISAPI ───────────────────────────────
